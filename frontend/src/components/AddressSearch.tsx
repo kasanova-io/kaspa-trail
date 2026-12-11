@@ -37,6 +37,9 @@ export default function AddressSearch({ onSearch, loading }: AddressSearchProps)
           </span>
           <input
             type="text"
+            aria-label="Kaspa address or domain"
+            aria-invalid={!!error}
+            aria-describedby={error ? "address-search-error" : undefined}
             value={input}
             onChange={(e) => {
               setInput(e.target.value);
@@ -67,7 +70,7 @@ export default function AddressSearch({ onSearch, loading }: AddressSearchProps)
         </button>
       </div>
       {error && (
-        <p className="mt-2 text-xs text-[var(--color-edge-send)] mono tracking-wide">{error}</p>
+        <p id="address-search-error" role="alert" className="mt-2 text-xs text-[var(--color-edge-send)] mono tracking-wide">{error}</p>
       )}
     </form>
   );
