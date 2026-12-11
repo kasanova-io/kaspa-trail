@@ -81,6 +81,7 @@ export default function GraphControls({
       {/* Search */}
       <input
         type="text"
+        aria-label="Search graph"
         value={searchQuery}
         onChange={(e) => onSearchChange(e.target.value)}
         placeholder="Search graph..."
@@ -90,23 +91,23 @@ export default function GraphControls({
       <div className="divider-v" />
 
       {/* Tool modes */}
-      <button className={btnCls(toolMode === "select")} onClick={() => onToolModeChange("select")}>
+      <button aria-pressed={toolMode === "select"} className={btnCls(toolMode === "select")} onClick={() => onToolModeChange("select")}>
         Select
       </button>
-      <button className={btnCls(toolMode === "path")} onClick={() => onToolModeChange("path")} title="Click two nodes to find shortest path">
+      <button aria-pressed={toolMode === "path"} className={btnCls(toolMode === "path")} onClick={() => onToolModeChange("path")} title="Click two nodes to find shortest path">
         Path
       </button>
-      <button className={btnCls(toolMode === "taint")} onClick={() => onToolModeChange("taint")} title="Click a node to trace forward taint">
+      <button aria-pressed={toolMode === "taint"} className={btnCls(toolMode === "taint")} onClick={() => onToolModeChange("taint")} title="Click a node to trace forward taint">
         Taint
       </button>
 
       <div className="divider-v" />
 
       {/* Layout */}
-      <button className={btnCls(layout === "force")} onClick={() => onLayoutChange("force")}>
+      <button aria-pressed={layout === "force"} className={btnCls(layout === "force")} onClick={() => onLayoutChange("force")}>
         Force
       </button>
-      <button className={btnCls(layout === "radial")} onClick={() => onLayoutChange("radial")}>
+      <button aria-pressed={layout === "radial"} className={btnCls(layout === "radial")} onClick={() => onLayoutChange("radial")}>
         Radial
       </button>
 
@@ -115,6 +116,7 @@ export default function GraphControls({
         <>
           <div className="divider-v" />
           <button
+            aria-pressed={protocolFilter === "all"}
             className={btnCls(protocolFilter === "all")}
             onClick={() => onProtocolFilterChange("all")}
           >
@@ -125,6 +127,7 @@ export default function GraphControls({
             return (
               <button
                 key={p}
+                aria-pressed={protocolFilter === p}
                 onClick={() => onProtocolFilterChange(p)}
                 className={`toolbar-btn ${
                   protocolFilter === p
@@ -141,6 +144,7 @@ export default function GraphControls({
             <>
               <span className="text-[var(--color-text-dim)] px-1">/</span>
               <select
+                aria-label="Filter by token"
                 value={tokenFilter}
                 onChange={(e) => onTokenFilterChange(e.target.value)}
                 className="toolbar-btn field-input px-2 py-1 text-[10px] bg-[var(--color-surface)] text-[var(--color-text)] border border-[var(--color-border)] rounded cursor-pointer"
@@ -162,12 +166,15 @@ export default function GraphControls({
         <>
           <button
             onClick={onTogglePlay}
+            aria-label={isPlaying ? "Pause timeline" : "Play timeline"}
             className="toolbar-btn toolbar-btn-inactive hover:text-[var(--color-accent)]"
           >
             {isPlaying ? "||" : "\u25B6"}
           </button>
           <input
             type="range"
+            aria-label="Transaction timeline"
+            aria-valuetext={`${Math.round(animationProgress)} percent`}
             min={0}
             max={100}
             value={animationProgress}
