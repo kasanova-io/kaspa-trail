@@ -83,6 +83,7 @@ class AddressDetails(BaseModel):
     first_tx_time: int | None = None  # unix ms
     last_tx_time: int | None = None  # unix ms
     primary_domain: str | None = None  # KNS primary .kas name
+    domains_incomplete: bool = False
     domains: list[DomainHolding] = Field(default_factory=list)
     tokens: list[TokenHolding] = Field(default_factory=list)
 

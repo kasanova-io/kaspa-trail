@@ -352,6 +352,7 @@ export default function Home() {
       } else if (!addr) {
         setGraph(null);
         setCurrentAddress("");
+        setError("");
       }
     }
     window.addEventListener("hashchange", onHashChange);
@@ -435,8 +436,8 @@ export default function Home() {
           )}
         </div>
         {(graph || loading) && <AddressSearch onSearch={handleSearch} loading={loading} />}
-        {error && (
-          <p className="mt-2 text-xs text-[var(--color-edge-send)] text-center mono tracking-wide">
+        {graph && error && (
+          <p role="alert" className="mt-2 text-xs text-[var(--color-edge-send)] text-center mono tracking-wide">
             {error}
           </p>
         )}
@@ -489,7 +490,7 @@ export default function Home() {
             />
           ) : !loading ? (
             <div className="h-full flex items-center justify-center">
-              <div className="empty-state text-center max-w-lg">
+              <div className={`${currentAddress ? "" : "empty-state"} text-center max-w-lg min-w-0 px-3`}>
                 {/* Decorative hex grid */}
                 <div className="mb-8 flex justify-center opacity-20">
                   <svg viewBox="0 0 200 60" width="200" height="60" fill="none">
@@ -504,12 +505,14 @@ export default function Home() {
                   Ready to investigate
                 </p>
                 <div className="mb-6 max-w-xl mx-auto">
-                  <AddressSearch onSearch={handleSearch} loading={loading} />
-                  {error && (
-                    <p className="mt-3 text-xs text-[var(--color-edge-send)] text-center mono tracking-wide">
-                      {error}
-                    </p>
-                  )}
+                  <AddressSearch
+                    key={currentAddress}
+                    onSearch={handleSearch}
+                    loading={loading}
+                    initialInput={currentAddress}
+                    lookupError={error}
+                    onEdit={() => setError("")}
+                  />
                 </div>
                 <div className="mt-6 flex justify-center flex-wrap gap-2 text-[10px]">
                   <span className="px-2.5 py-1 rounded bg-[#3366aa22] text-[#6699dd] font-semibold tracking-wider uppercase">KAS</span>

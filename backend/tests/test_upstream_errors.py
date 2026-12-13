@@ -156,3 +156,121 @@ def test_retry_after_http_date():
 @pytest.mark.parametrize("value", [None, "", "garbage", "-1", "NaN", "inf", "9" * 400])
 def test_invalid_retry_after_uses_fallback(value):
     assert retry_after_seconds(value) is None
+
+
+@pytest.mark.parametrize(
+    "status,body",
+    [
+        (200, "<html>Unavailable</html>"),
+        (404, "<html>Unknown route</html>"),
+        (200, '{"success":false,"message":"maintenance"}'),
+        (200, '{"success":true,"data":[]}'),
+        (200, '{"success":true,"data":{"owner":"unknown"}}'),
+        (200, '{"success":true,"data":{"owner":"' + ADDRESS + '","asset":"different.kas"}}'),
+        (200, '{"success":true,"data":{"owner":"' + ADDRESS + '"}}'),
+        (200, '{"success":true,"data":{"asset":"fixture.kas","owner":"unknown"}}'),
+        (200, '{"success":true,"data":null}'),
+        (200, '{"success":false,"error":"Primary name not found"}'),
+        (502, "unavailable"),
+    ],
+)
+async def test_kns_outage_is_not_an_absent_domain(clients, httpx_mock, status, body):
+    httpx_mock.add_response(
+        url="https://kns.test/api/v1/fixture.kas/owner", status_code=status, text=body
+    )
+    response = await get_route("/api/resolve/fixture.kas")
+    assert response.status_code == 503
+    assert "unavailable" in response.json()["detail"].lower()
+    assert "<html>" not in response.json()["detail"]
+
+
+async def test_kns_valid_owner_and_verified_absence(clients, httpx_mock):
+    url = "https://kns.test/api/v1/fixture.kas/owner"
+    httpx_mock.add_response(
+        url=url, json={"success": True, "data": {"asset": "fixture.kas", "owner": ADDRESS}}
+    )
+    httpx_mock.add_response(url=url, json={"success": False, "error": "Domain not found"})
+    assert (await get_route("/api/resolve/Fixture.kas")).json() == {
+        "domain": "fixture.kas",
+        "address": ADDRESS,
+    }
+    assert (await get_route("/api/resolve/fixture.kas")).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "primary",
+        "domains",
+        "both",
+        "wrong_primary",
+        "blank",
+        "wrong_owner",
+        "inscription",
+        "partial",
+        "neither",
+    ],
+)
+async def test_optional_kns_failure_preserves_details(clients, httpx_mock, failure):
+    httpx_mock.add_response(url=COUNT_URL, json={"total": 0})
+    httpx_mock.add_response(url=f"{API}/addresses/{ADDRESS}/balance", json={"balance": 100})
+    httpx_mock.add_response(
+        url=f"https://kasplex.test/v1/krc20/address/{ADDRESS}/tokenlist", json={"result": []}
+    )
+    primary = f"https://kns.test/api/v1/primary-name/{ADDRESS}"
+    domains = f"https://kns.test/api/v1/assets?owner={ADDRESS}&type=domain"
+    if failure in ("primary", "both"):
+        httpx_mock.add_response(url=primary, text="<html>Registrar</html>")
+    else:
+        httpx_mock.add_response(
+            url=primary,
+            json={
+                "success": True,
+                "data": {
+                    "ownerAddress": "elsewhere" if failure == "wrong_primary" else ADDRESS,
+                    "domain": {"fullName": " " if failure == "blank" else "fixture.kas"},
+                },
+            },
+        )
+    if failure in ("domains", "both"):
+        httpx_mock.add_exception(httpx.ConnectError("offline"), url=domains)
+    else:
+        httpx_mock.add_response(
+            url=domains,
+            json={
+                "success": True,
+                "data": {
+                    "assets": [
+                        {
+                            "asset": "fixture.kas",
+                            "owner": "elsewhere" if failure == "wrong_owner" else ADDRESS,
+                            "isDomain": failure != "inscription",
+                        }
+                    ],
+                    "pagination": {"totalItems": 2 if failure == "partial" else 1},
+                },
+            },
+        )
+    response = await get_route(f"/api/address/{ADDRESS}/details")
+    assert response.status_code == 200
+    details = response.json()
+    assert details["balance"] == 100
+    assert details["domains_incomplete"] is (failure != "neither")
+    assert details["primary_domain"] == (
+        None if failure in ("primary", "both", "wrong_primary", "blank") else "fixture.kas"
+    )
+    assert details["domains"] == (
+        []
+        if failure in ("domains", "both", "wrong_owner", "inscription")
+        else [{"name": "fixture.kas", "status": "default"}]
+    )
+
+
+@pytest.mark.parametrize("status", [200, 404])
+async def test_absent_primary_name_is_not_an_outage(clients, httpx_mock, status):
+    httpx_mock.add_response(
+        url=f"https://kns.test/api/v1/primary-name/{ADDRESS}",
+        status_code=status,
+        json={"success": False, "error": "Primary name not found"},
+    )
+    assert await main.kns_client.get_primary_name(ADDRESS) is None

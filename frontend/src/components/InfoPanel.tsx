@@ -66,7 +66,8 @@ export default function InfoPanel({
   prices,
   onLabelChange,
 }: InfoPanelProps) {
-  const [details, setDetails] = useState<AddressDetails | null>(null);
+  const [loadedDetails, setDetails] = useState<AddressDetails | null>(null);
+  const details = loadedDetails?.address === selectedNode?.id ? loadedDetails : null;
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [labelInput, setLabelInput] = useState("");
 
@@ -164,6 +165,11 @@ export default function InfoPanel({
           )}
         </div>
 
+        {details?.domains_incomplete && (
+          <p role="status" className="text-xs text-[var(--color-text-dim)]">
+            Some domain information is unavailable.
+          </p>
+        )}
         {details && details.domains.length > 0 && (
           <div className="space-y-1.5">
             <p className="section-label">Domains ({details.domains.length})</p>
