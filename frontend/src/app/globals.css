@@ -943,6 +943,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
 
   /* Toolbar — horizontal scroll */
   .toolbar {
+    flex-shrink: 0;
     overflow-x: auto;
     flex-wrap: nowrap;
     -webkit-overflow-scrolling: touch;
