@@ -69,6 +69,7 @@ export interface AddressDetails {
   last_tx_time: number | null;
   primary_domain: string | null;
   domains: DomainHolding[];
+  domains_incomplete?: boolean;
   tokens: TokenHolding[];
 }
 
@@ -114,8 +115,14 @@ export async function resolveDomain(
 ): Promise<{ address: string; domain: string }> {
   const resp = await fetch(`/api/resolve/${domain}`);
   if (!resp.ok) {
-    const err = await resp.json().catch(() => ({ detail: resp.statusText }));
-    throw new Error(err.detail || "Domain not found");
+    const err = await resp.json().catch(() => null);
+    if (resp.status === 404 && err?.detail === `Domain ${domain.toLowerCase()} not found`) {
+      throw new Error(err.detail);
+    }
+    if (resp.status !== 404 && typeof err?.detail === "string" && err.detail) {
+      throw new Error(err.detail);
+    }
+    throw new Error("Domain lookup is temporarily unavailable. Please try again.");
   }
   return resp.json();
 }

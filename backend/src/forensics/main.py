@@ -15,7 +15,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from forensics.graph_builder import build_address_graph
-from forensics.kaspa_client import KaspaClient, KasplexClient, KnsClient, retry_after_seconds
+from forensics.kaspa_client import (
+    KaspaClient,
+    KasplexClient,
+    KnsClient,
+    KnsResponseError,
+    retry_after_seconds,
+)
 from forensics.models import (
     AddressDetails,
     AddressGraph,
@@ -129,8 +135,16 @@ async def resolve_domain(domain: str):
     domain = domain.lower()
     if not KNS_DOMAIN_RE.match(domain):
         raise HTTPException(status_code=400, detail="Invalid KNS domain format")
-    address = await kns_client.resolve_domain(domain)
-    if not address:
+    try:
+        address = await kns_client.resolve_domain(domain)
+        if address is not None and not KASPA_ADDRESS_RE.fullmatch(address):
+            raise KnsResponseError
+    except KnsResponseError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Domain lookup is temporarily unavailable. Try again or enter a Kaspa address.",
+        ) from exc
+    if address is None:
         raise HTTPException(status_code=404, detail=f"Domain {domain} not found")
     return ResolveResponse(address=address, domain=domain)
 
@@ -251,18 +265,28 @@ async def get_address_details(address: str):
     """Fetch detailed address info: balance, tx timestamps, KNS domains, KRC20 tokens."""
     _validate_address(address)
 
+    domains_incomplete = False
+
+    async def optional_domain_info(lookup, fallback):
+        nonlocal domains_incomplete
+        try:
+            return await lookup(address)
+        except (httpx.HTTPError, KnsResponseError):
+            domains_incomplete = True
+            return fallback
+
     # Fetch everything concurrently
     (
         balance_data,
         count_data,
         primary_name,
-        domains_raw,
+        (domains_raw, partial_page),
         tokens_raw,
     ) = await asyncio.gather(
         client.get_balance(address),
         client.get_tx_count(address),
-        kns_client.get_primary_name(address),
-        kns_client.get_domains_by_owner(address),
+        optional_domain_info(kns_client.get_primary_name, None),
+        optional_domain_info(kns_client.get_domains_by_owner, ([], True)),
         kasplex_client.get_token_balances(address),
     )
 
@@ -288,6 +312,7 @@ async def get_address_details(address: str):
         first_tx_time=first_tx_time,
         last_tx_time=last_tx_time,
         primary_domain=primary_name,
+        domains_incomplete=domains_incomplete or partial_page,
         domains=[DomainHolding(name=d["name"], status=d["status"]) for d in domains_raw],
         tokens=[
             TokenHolding(tick=t["tick"], balance=t["balance"], decimals=t["decimals"])
