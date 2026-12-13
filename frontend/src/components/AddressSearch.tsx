@@ -9,13 +9,20 @@ import { isKnsDomain } from "@/lib/api";
 interface AddressSearchProps {
   onSearch: (input: string) => void;
   loading: boolean;
+  initialInput?: string;
+  lookupError?: string;
+  onEdit?: () => void;
 }
 
 const KASPA_ADDR_RE = /^kaspa:[a-z0-9]{61,63}$/;
 
-export default function AddressSearch({ onSearch, loading }: AddressSearchProps) {
-  const [input, setInput] = useState("");
+export default function AddressSearch({
+  onSearch, loading, initialInput = "", lookupError, onEdit,
+}: AddressSearchProps) {
+  const [input, setInput] = useState(initialInput);
   const [error, setError] = useState("");
+
+  const message = error || lookupError;
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -39,10 +46,11 @@ export default function AddressSearch({ onSearch, loading }: AddressSearchProps)
             type="text"
             aria-label="Kaspa address or domain"
             aria-invalid={!!error}
-            aria-describedby={error ? "address-search-error" : undefined}
+            aria-describedby={message ? "address-search-error" : undefined}
             value={input}
             onChange={(e) => {
               setInput(e.target.value);
+              onEdit?.();
               setError("");
             }}
             placeholder="Enter a kaspa address or .kas domain to start"
@@ -69,8 +77,8 @@ export default function AddressSearch({ onSearch, loading }: AddressSearchProps)
           )}
         </button>
       </div>
-      {error && (
-        <p id="address-search-error" role="alert" className="mt-2 text-xs text-[var(--color-edge-send)] mono tracking-wide">{error}</p>
+      {message && (
+        <p id="address-search-error" role="alert" className="mt-2 text-xs text-[var(--color-edge-send)] mono tracking-wide">{message}</p>
       )}
     </form>
   );

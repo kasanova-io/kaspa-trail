@@ -150,30 +150,71 @@ class KaspaClient:
         await self._client.aclose()
 
 
+class KnsResponseError(Exception):
+    """The registrar did not return a usable answer."""
+
+
 class KnsClient:
     def __init__(self, base_url: str = KNS_API_BASE):
         self._client = httpx.AsyncClient(base_url=base_url, timeout=REQUEST_TIMEOUT)
 
-    async def resolve_domain(self, domain: str) -> str | None:
-        """Resolve a .kas domain to its owner address. Returns None if not found."""
-        resp = await self._client.get(f"/api/v1/{domain}/owner")
-        if resp.status_code != 200:
+    async def _data(self, path: str, *, absent: str | None = None, **kwargs) -> dict | None:
+        response = await self._client.get(path, **kwargs)
+        if response.status_code not in (200, 404):
+            response.raise_for_status()
+            raise KnsResponseError
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise KnsResponseError from exc
+        if not isinstance(body, dict):
+            raise KnsResponseError
+        data = body.get("data")
+        if (
+            absent is not None
+            and body.get("success") is False
+            and body.get("error") == absent
+            and data is None
+        ):
             return None
-        data = resp.json()
-        if data.get("success") and data.get("data"):
-            return data["data"].get("owner")
-        return None
+        if (
+            response.status_code != 200
+            or body.get("success") is not True
+            or not isinstance(data, dict)
+        ):
+            raise KnsResponseError
+        return data
+
+    async def resolve_domain(self, domain: str) -> str | None:
+        """Only an explicit empty result means no owner."""
+        data = await self._data(f"/api/v1/{domain}/owner", absent="Domain not found")
+        if data is None:
+            return None
+        asset = data.get("asset")
+        if (
+            not isinstance(asset, str)
+            or asset.lower() != domain
+            or not isinstance(data.get("owner"), str)
+        ):
+            raise KnsResponseError
+        return data["owner"]
 
     async def get_primary_name(self, address: str) -> str | None:
-        """Get the primary .kas name for an address. Returns None if not set."""
-        resp = await self._client.get(f"/api/v1/primary-name/{address}")
-        if resp.status_code != 200:
+        data = await self._data(f"/api/v1/primary-name/{address}", absent="Primary name not found")
+        if data is None:
             return None
-        data = resp.json()
-        if data.get("success") and data.get("data"):
-            domain = data["data"].get("domain", {})
-            return domain.get("fullName")
-        return None
+        if data.get("ownerAddress") != address:
+            raise KnsResponseError
+        if "domain" in data and data["domain"] is None:
+            return None
+        domain = data.get("domain")
+        if (
+            not isinstance(domain, dict)
+            or not isinstance(domain.get("fullName"), str)
+            or not domain["fullName"].strip()
+        ):
+            raise KnsResponseError
+        return domain["fullName"]
 
     async def get_primary_names_batch(self, addresses: list[str]) -> dict[str, str]:
         """Fetch primary names for multiple addresses concurrently.
@@ -192,16 +233,26 @@ class KnsClient:
         await asyncio.gather(*(fetch_one(a) for a in addresses), return_exceptions=True)
         return results
 
-    async def get_domains_by_owner(self, address: str) -> list[dict]:
-        """Get all domains owned by an address. Returns list of {name, status}."""
-        resp = await self._client.get("/api/v1/assets", params={"owner": address, "type": "domain"})
-        if resp.status_code != 200:
-            return []
-        data = resp.json()
-        if not data.get("success") or not data.get("data"):
-            return []
-        assets = data["data"].get("assets", [])
-        return [{"name": a.get("asset", ""), "status": a.get("status", "default")} for a in assets]
+    async def get_domains_by_owner(self, address: str) -> tuple[list[dict], bool]:
+        """Return verified domain rows and whether the response is partial."""
+        data = await self._data("/api/v1/assets", params={"owner": address, "type": "domain"})
+        if data is None or not isinstance(data.get("assets"), list):
+            raise KnsResponseError
+        domains = []
+        for item in data["assets"]:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("asset"), str)
+                or not item["asset"].strip()
+                or item.get("owner") != address
+                or item.get("isDomain") is not True
+                or not isinstance(item.get("status", "default"), str)
+            ):
+                raise KnsResponseError
+            domains.append({"name": item["asset"], "status": item.get("status", "default")})
+        pagination = data.get("pagination")
+        total = pagination.get("totalItems") if isinstance(pagination, dict) else None
+        return domains, type(total) is not int or total != len(domains)
 
     async def close(self):
         await self._client.aclose()
