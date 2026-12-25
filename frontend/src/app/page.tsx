@@ -9,10 +9,10 @@ import Counterparties from "@/components/Counterparties";
 import CovenantView, { type CovenantEntry } from "@/components/CovenantView";
 import GraphControls, { type LayoutType, type ToolMode } from "@/components/GraphControls";
 import GraphView, { type GraphViewHandle } from "@/components/GraphView";
+import FamousAddresses from "@/components/FamousAddresses";
 import Icon from "@/components/Icon";
 import InfoPanel, { Holdings, type Selection } from "@/components/InfoPanel";
 import Menu from "@/components/Menu";
-import SampleGel from "@/components/SampleGel";
 import Timeline from "@/components/Timeline";
 import TxList, { hiddenText } from "@/components/TxList";
 import {
@@ -25,6 +25,7 @@ import {
   type AddressDetails, type AddressGraph, type GraphEdge, type GraphNode, type PricePoint, type TxSummary, type UnspentPayment,
 } from "@/lib/api";
 import { createCase, deleteCase, getLabels, listCases, normalizeGraph, saveCase, type SavedCase } from "@/lib/caseStore";
+import { FAMOUS } from "@/lib/famous";
 import { formatDate, formatDateTime, formatKas, formatUsd, PROTOCOLS } from "@/lib/format";
 import { computeForwardTaint, findShortestPath } from "@/lib/graphAnalysis";
 
@@ -35,10 +36,6 @@ const NEXT_PAGE = 500;
 const NETWORK_LIMIT = 60;
 const DAY = 86_400_000;
 const PLAY_MS = 9000;
-const EXAMPLE = {
-  name: "Kaspa Dollar donations",
-  address: "kaspa:qpy0rvs9mkfa66vnhre4dwsc4c0nu8jhvk0jlfzvq7x8pejjezpujpyrwecl6",
-};
 
 function readHash(): string {
   let hash = "";
@@ -518,10 +515,7 @@ export default function Home() {
             <h1>Trace a Kaspa address</h1>
             <AddressSearch key={query} large onSearch={open} loading={loading} initialInput={query} lookupError={error} onEdit={() => setError("")} />
           </div>
-          <SampleGel name={EXAMPLE.name} onOpen={() => open(EXAMPLE.address)} />
-          <p className="home-example">
-            Higher bands are larger payments. Split bands moved a covenant. These are the <button className="link" onClick={() => open(EXAMPLE.address)}>{EXAMPLE.name}</button> until December 24, 2026.
-          </p>
+          <FamousAddresses onOpen={open} />
           {cases.length > 0 && (
             <section>
               <h2>Saved cases</h2>
@@ -564,7 +558,7 @@ export default function Home() {
         <main className="workspace">
           <section className="subject">
             <div>
-              <h1>{nameOf(graph.center) ?? details?.primary_domain ?? (graph.center === EXAMPLE.address ? EXAMPLE.name : "Address")}</h1>
+              <h1>{nameOf(graph.center) ?? details?.primary_domain ?? FAMOUS.find((f) => f.address === graph.center)?.name ?? "Address"}</h1>
               <p className="address-line"><span className="hash full">{graph.center}</span><CopyButton value={graph.center} /></p>
             </div>
             <dl className="facts">

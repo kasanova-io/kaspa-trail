@@ -274,7 +274,10 @@ async def get_address_graph(
         # Counted after the page, so a payment that arrives in between cannot hide an old one.
         tx_total = (await client.get_tx_count(address))["total"]
 
-    krc20_ops = await kasplex_client.get_operations(address)
+    times = [tx["block_time"] for tx in all_transactions if tx.get("block_time")]
+    krc20_ops = (
+        await kasplex_client.get_operations(address, min(times), max(times)) if times else {}
+    )
 
     # Build P2SH address → full op mapping from reveal transactions.
     # Reveals spend FROM P2SH addresses; commits send TO them.

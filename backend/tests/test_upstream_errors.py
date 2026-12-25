@@ -47,10 +47,6 @@ async def get_route(path):
 async def test_new_address_graph_recovers_from_rate_limit(clients, httpx_mock, sleep):
     httpx_mock.add_response(url=COUNT_URL, status_code=429, headers={"Retry-After": "1"})
     httpx_mock.add_response(url=COUNT_URL, json={"total": 0})
-    httpx_mock.add_response(
-        url=f"https://kasplex.test/v1/krc20/oplist?address={ADDRESS}&limit=50",
-        json={"result": []},
-    )
     httpx_mock.add_response(url=f"https://kns.test/api/v1/primary-name/{ADDRESS}", status_code=404)
 
     response = await get_route(f"/api/address/{ADDRESS}/graph?tx_limit=100")
