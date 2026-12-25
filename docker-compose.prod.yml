@@ -15,6 +15,7 @@ services:
       - PYTHONPATH=/app
       - PYTHONUNBUFFERED=1
       - CORS_ORIGINS=https://forensics.kasanova.app
+      - KASPA_NODE_URL=${KASPA_NODE_URL-ws://kaspad_mainnet:18110}
     healthcheck:
       test: ['CMD', 'curl', '-f', 'http://localhost:80/api/health']
       interval: 30s

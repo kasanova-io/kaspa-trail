@@ -1,10 +1,11 @@
-// ABOUTME: Search bar component for entering a Kaspa address or .kas domain.
-// ABOUTME: Validates address format or KNS domain before submitting.
+// ABOUTME: Search field for an address, a .kas name or a transaction ID.
+// ABOUTME: Checks the format before it starts a lookup.
 
 "use client";
 
 import { useState } from "react";
 import { isKnsDomain } from "@/lib/api";
+import Icon from "./Icon";
 
 interface AddressSearchProps {
   onSearch: (input: string) => void;
@@ -12,74 +13,44 @@ interface AddressSearchProps {
   initialInput?: string;
   lookupError?: string;
   onEdit?: () => void;
+  large?: boolean;
 }
 
 const KASPA_ADDR_RE = /^kaspa:[a-z0-9]{61,63}$/;
+export const TX_ID_RE = /^[0-9a-f]{64}$/;
 
 export default function AddressSearch({
-  onSearch, loading, initialInput = "", lookupError, onEdit,
+  onSearch, loading, initialInput = "", lookupError, onEdit, large,
 }: AddressSearchProps) {
   const [input, setInput] = useState(initialInput);
   const [error, setError] = useState("");
-
   const message = error || lookupError;
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const trimmed = input.trim().toLowerCase();
-    if (KASPA_ADDR_RE.test(trimmed) || isKnsDomain(trimmed)) {
+    const value = input.trim().toLowerCase();
+    if (KASPA_ADDR_RE.test(value) || isKnsDomain(value) || TX_ID_RE.test(value)) {
       setError("");
-      onSearch(trimmed);
+      onSearch(value);
       return;
     }
-    setError("Enter a Kaspa address or .kas domain");
+    setError("Enter a full kaspa: address, a .kas name or a 64-character transaction ID.");
   }
 
   return (
-    <form onSubmit={handleSubmit} className="w-full max-w-3xl mx-auto">
-      <div className="search-container flex gap-2">
-        <div className="flex-1 relative">
-          <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-text-dim)] text-[10px] tracking-widest uppercase select-none pointer-events-none">
-            &gt;
-          </span>
-          <input
-            type="text"
-            aria-label="Kaspa address or domain"
-            aria-invalid={!!error}
-            aria-describedby={message ? "address-search-error" : undefined}
-            value={input}
-            onChange={(e) => {
-              setInput(e.target.value);
-              onEdit?.();
-              setError("");
-            }}
-            placeholder="Enter a kaspa address or .kas domain to start"
-            className="w-full pl-8 pr-4 py-3 rounded-lg search-input"
-            disabled={loading}
-          />
-        </div>
-        <button
-          type="submit"
-          disabled={loading}
-          className="px-6 py-3 rounded-lg search-button
-            disabled:opacity-50 disabled:cursor-wait cursor-pointer"
-        >
-          {loading ? (
-            <span className="inline-flex items-center gap-1.5">
-              <svg className="animate-spin w-3.5 h-3.5" viewBox="0 0 16 16" fill="none">
-                <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="2" opacity="0.3" />
-                <path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-              </svg>
-              Tracing
-            </span>
-          ) : (
-            "Trace"
-          )}
+    <form onSubmit={handleSubmit} className={`search ${large ? "search-large" : ""}`} role="search">
+      <div className="search-field">
+        <Icon name="search" />
+        <input type="text" spellCheck={false} autoComplete="off" autoCapitalize="none"
+          aria-label="Address, .kas name or covenant transaction ID"
+          aria-invalid={!!message} aria-describedby={message ? "search-error" : undefined}
+          placeholder="Address, .kas name or covenant transaction ID" value={input} disabled={loading}
+          onChange={(e) => { setInput(e.target.value); setError(""); onEdit?.(); }} />
+        <button type="submit" className="button primary" disabled={loading || !input.trim()}>
+          {loading ? "Loading…" : "Investigate"}
         </button>
       </div>
-      {message && (
-        <p id="address-search-error" role="alert" className="mt-2 text-xs text-[var(--color-edge-send)] mono tracking-wide">{message}</p>
-      )}
+      {message && <p id="search-error" role="alert" className="alert">{message}</p>}
     </form>
   );
 }
