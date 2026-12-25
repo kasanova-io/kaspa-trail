@@ -116,12 +116,13 @@ h3 { font-size: 0.875rem; font-weight: 600; margin-bottom: 4px; }
 .panel-bar { display: flex; align-items: center; gap: 12px; padding: 10px 14px; flex-wrap: wrap; }
 
 .home { display: grid; grid-template-columns: minmax(0, 1fr); }
-.home-search { padding: 40px 24px 36px; display: grid; gap: 16px; }
+.home-search { padding: 40px 24px 20px; display: grid; gap: 16px; }
 .home h1 { font-size: 2.5rem; font-weight: 500; letter-spacing: -0.015em; line-height: 1; }
 .home-search .search { max-width: 860px; }
 .sample { display: block; width: 100%; height: clamp(300px, 60dvh, 720px); background: var(--gel); position: relative; }
 .sample canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .sample:focus-visible { outline-offset: -4px; }
+.famous { padding-inline: 24px; overflow-x: auto; scrollbar-width: none; }
 .home-example, .home section, .home footer { padding: 14px 24px 0; }
 .home-example { color: var(--muted); }
 .home section { max-width: 860px; margin-top: 20px; }
@@ -158,7 +159,7 @@ h3 { font-size: 0.875rem; font-weight: 600; margin-bottom: 4px; }
 .tabs button { min-height: 52px; font-weight: 600; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; }
 .tabs button span { margin-left: 6px; font-weight: 400; }
 .tabs button:hover { color: var(--ink); }
-.tabs button[aria-selected="true"] { color: var(--ink); border-color: var(--ink); }
+.tabs button:is([aria-selected="true"], [aria-pressed="true"]) { color: var(--ink); border-color: var(--ink); }
 .filters { display: flex; gap: 8px; flex-wrap: wrap; padding: 8px 0; }
 
 .finding { padding: 14px 14px 6px; font-size: 0.9375rem; }
@@ -290,7 +291,7 @@ h3 { font-size: 0.875rem; font-weight: 600; margin-bottom: 4px; }
   .panel-bar, .graph-controls, .finding, .subject { padding-inline: 14px; }
   .banner { margin-inline: 14px; }
   .home-search { padding: 20px 14px; }
-  .home-example, .home section, .home footer { padding-inline: 14px; }
+  .famous, .home-example, .home section, .home footer { padding-inline: 14px; }
   .home h1 { font-size: 2.125rem; }
   .search-large .search-field { flex-wrap: wrap; padding: 6px 6px 6px 12px; }
   .search-large .button { width: 100%; }
