@@ -11,16 +11,24 @@ from email.utils import parsedate_to_datetime
 import httpx
 
 from forensics.cache import TTLCache
+from forensics.covenants import covenant_ids
 
 logger = logging.getLogger(__name__)
 
 KASPA_API_BASE = os.getenv("KASPA_API_URL", "https://api.kaspa.org")
 KNS_API_BASE = os.getenv("KNS_API_URL", "https://api.knsdomains.org/mainnet")
 KASPLEX_API_BASE = os.getenv("KASPLEX_API_URL", "https://api.kasplex.org")
+KCC_API_BASE = os.getenv("KCC_API_URL", "https://kcc-api-production.up.railway.app")
 REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "30.0"))
 
 
 TX_CACHE_TTL = 3600.0  # 1 hour — confirmed transactions are immutable
+PAGE_CACHE_TTL = 300.0
+PENDING_CACHE_TTL = 60.0  # a page with a transaction that is not accepted yet
+NAME_CACHE_TTL = 3600.0
+TOKEN_PAGE = 50
+KCC_CACHE_TTL = 3600.0  # 1 hour — tokens are registered rarely
+KCC_RETRY_TTL = 60.0  # after a failed registry request
 OPLIST_CACHE_TTL = 300.0  # 5 min — new ops may appear for active addresses
 RATE_LIMIT_RETRIES = 2
 MAX_RETRY_DELAY = 5.0
@@ -47,10 +55,15 @@ class KaspaClient:
         self._base_url = base_url
         self._client = httpx.AsyncClient(base_url=base_url, timeout=REQUEST_TIMEOUT)
         self._tx_cache = TTLCache(default_ttl=TX_CACHE_TTL, max_size=5000)
+        # A page can hold 500 transactions, so only a few are kept.
+        self._page_cache = TTLCache(default_ttl=PAGE_CACHE_TTL, max_size=20)
 
     async def _get(self, path: str, **kwargs) -> httpx.Response:
+        return await self._request("GET", path, **kwargs)
+
+    async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
         for attempt in range(RATE_LIMIT_RETRIES + 1):
-            resp = await self._client.get(path, **kwargs)
+            resp = await self._client.request(method, path, **kwargs)
             if resp.status_code != 429 or attempt == RATE_LIMIT_RETRIES:
                 resp.raise_for_status()
                 return resp
@@ -77,9 +90,12 @@ class KaspaClient:
         address: str,
         limit: int = 50,
         offset: int = 0,
+        total: int | None = None,
     ) -> list[dict]:
-        cache_key = f"txs:{address}:{limit}:{offset}"
-        cached = self._tx_cache.get(cache_key)
+        # A new payment moves every offset, so a page is only valid for one transaction count.
+        cache_key = f"txs:{address}:{total}:{limit}:{offset}"
+        pages = self._page_cache if limit > 1 else self._tx_cache
+        cached = pages.get(cache_key) if total is not None else None
         if cached is not None:
             return cached
         resp = await self._get(
@@ -91,9 +107,48 @@ class KaspaClient:
             },
         )
         result = resp.json()
-        if result:
-            self._tx_cache.set(cache_key, result)
+        if result and total is not None:
+            settled = all(tx.get("is_accepted") for tx in result)
+            pages.set(cache_key, result, ttl=None if settled else PENDING_CACHE_TTL)
+        for tx in result:
+            # Lineage tracing looks these up by ID.
+            if covenant_ids(tx):
+                self._remember(tx)
         return result
+
+    def _remember(self, tx: dict) -> None:
+        """Keep an accepted transaction. One that is not accepted yet can still change."""
+        if tx.get("is_accepted"):
+            self._tx_cache.set(f"tx:{tx['transaction_id'].lower()}", tx)
+
+    async def get_state_transactions(self, address: str, limit: int) -> list[dict]:
+        """Newest transactions of a covenant state address. Not cached: it can be spent next."""
+        resp = await self._get(
+            f"/addresses/{address}/full-transactions",
+            params={"limit": limit, "resolve_previous_outpoints": "light"},
+        )
+        return resp.json()
+
+    async def find_transactions(self, tx_ids: list[str]) -> dict[str, dict]:
+        """Fetch transactions by ID and report upstream failures to the caller."""
+        found = {}
+        for tx_id in tx_ids:
+            cached = self._tx_cache.get(f"tx:{tx_id}")
+            if cached is not None:
+                found[tx_id] = cached
+        missing = [t for t in tx_ids if t not in found]
+        if missing:
+            resp = await self._request(
+                "POST",
+                "/transactions/search",
+                json={"transactionIds": missing},
+                params={"resolve_previous_outpoints": "light"},
+            )
+            for tx in resp.json():
+                tx_id = tx["transaction_id"].lower()
+                self._remember(tx)
+                found[tx_id] = tx
+        return found
 
     async def get_transactions_by_hash(self, tx_ids: list[str]) -> list[dict]:
         """Fetch full transaction data for specific transaction hashes.
@@ -129,7 +184,7 @@ class KaspaClient:
                         tid = tx.get("transaction_id", "")
                         if tid:
                             key = tid.lower()
-                            self._tx_cache.set(f"tx:{key}", tx)
+                            self._remember(tx)
                             results[key] = tx
                 except Exception:
                     logger.warning(
@@ -157,6 +212,8 @@ class KnsResponseError(Exception):
 class KnsClient:
     def __init__(self, base_url: str = KNS_API_BASE):
         self._client = httpx.AsyncClient(base_url=base_url, timeout=REQUEST_TIMEOUT)
+        self._names = TTLCache(default_ttl=NAME_CACHE_TTL, max_size=20_000)  # "" means no name
+        self._name_slots = asyncio.Semaphore(20)  # shared by all visitors
 
     async def _data(self, path: str, *, absent: str | None = None, **kwargs) -> dict | None:
         response = await self._client.get(path, **kwargs)
@@ -216,19 +273,23 @@ class KnsClient:
             raise KnsResponseError
         return domain["fullName"]
 
-    async def get_primary_names_batch(self, addresses: list[str]) -> dict[str, str]:
+    async def get_primary_names_batch(
+        self, addresses: list[str], results: dict[str, str] | None = None
+    ) -> dict[str, str]:
         """Fetch primary names for multiple addresses concurrently.
         Returns {address: "name.kas"} for addresses that have primary names.
+        Pass `results` to read the names that are ready before all lookups finish.
         """
-        results: dict[str, str] = {}
-        # Limit concurrency to avoid hammering the API
-        semaphore = asyncio.Semaphore(10)
+        results = {} if results is None else results
 
         async def fetch_one(addr: str):
-            async with semaphore:
-                name = await self.get_primary_name(addr)
-                if name:
-                    results[addr] = name
+            name = self._names.get(addr)
+            if name is None:
+                async with self._name_slots:
+                    name = await self.get_primary_name(addr) or ""
+                self._names.set(addr, name)
+            if name:
+                results[addr] = name
 
         await asyncio.gather(*(fetch_one(a) for a in addresses), return_exceptions=True)
         return results
@@ -265,11 +326,18 @@ class KasplexClient:
 
     async def get_token_balances(self, address: str) -> list[dict]:
         """Get KRC20 token balances for an address."""
-        resp = await self._client.get(f"/v1/krc20/address/{address}/tokenlist")
-        if resp.status_code != 200:
-            return []
-        data = resp.json()
-        result = data.get("result", [])
+        result: list[dict] = []
+        params: dict[str, str] = {}
+        for _ in range(10):
+            resp = await self._client.get(f"/v1/krc20/address/{address}/tokenlist", params=params)
+            resp.raise_for_status()
+            data = resp.json()
+            page = data.get("result") or []
+            result += page
+            # The cursor is also set on the last page, so a short page is what ends the list.
+            if len(page) < TOKEN_PAGE or not data.get("next"):
+                break
+            params = {"next": data["next"]}
         return [
             {
                 "tick": t.get("tick", ""),
@@ -336,6 +404,33 @@ class KasplexClient:
         if ops:
             self._ops_cache.set(cache_key, ops)
         return ops
+
+    async def close(self):
+        await self._client.aclose()
+
+
+class KccClient:
+    """Names of registered KCC20 tokens. Covenants work without it."""
+
+    def __init__(self, base_url: str = KCC_API_BASE):
+        self._client = httpx.AsyncClient(base_url=base_url, timeout=min(REQUEST_TIMEOUT, 5.0))
+        self._cache = TTLCache(default_ttl=KCC_CACHE_TTL, max_size=1)
+
+    async def get_covenant_names(self) -> dict[str, str]:
+        """Return {covenant_id: symbol}, or an empty mapping when unavailable."""
+        cached = self._cache.get("names")
+        if cached is not None:
+            return cached
+        try:
+            resp = await self._client.get("/v1/tokens")
+            resp.raise_for_status()
+            names = {t["covenantId"].lower(): t["symbol"] for t in resp.json()["tokens"]}
+            self._cache.set("names", names)
+            return names
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+            logger.warning("KCC token registry unavailable", exc_info=True)
+            self._cache.set("names", {}, ttl=KCC_RETRY_TTL)
+            return {}
 
     async def close(self):
         await self._client.aclose()

@@ -1,5 +1,6 @@
 """Exercise real clients and API routes with controlled upstream HTTP responses."""
 
+import re
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from unittest.mock import AsyncMock
@@ -72,7 +73,7 @@ async def test_persistent_rate_limit_is_visible_not_empty_graph(clients, httpx_m
 
     assert response.status_code == 503
     assert response.headers["Retry-After"] == "30"
-    assert "rate limiting" in response.json()["detail"]
+    assert response.json()["detail"] == "The Kaspa data limit is reached. Try again in 30 seconds."
     assert "tx_total" not in response.json()
     assert [call.args[0] for call in sleep.await_args_list] == [0.5, 1.0]
 
@@ -84,7 +85,7 @@ async def test_long_cooldown_is_not_retried_early(clients, httpx_mock, sleep):
 
     assert response.status_code == 503
     assert response.headers["Retry-After"] == "120"
-    assert "120 seconds" in response.json()["detail"]
+    assert "2 minutes" in response.json()["detail"]
     sleep.assert_not_awaited()
 
 
@@ -97,7 +98,7 @@ async def test_other_upstream_errors_are_not_retried_or_treated_as_empty(
     response = await get_route(f"/api/address/{ADDRESS}/graph")
 
     assert response.status_code == 503
-    assert "temporarily unavailable" in response.json()["detail"]
+    assert "not available" in response.json()["detail"]
     assert "private upstream error" not in response.text
     sleep.assert_not_awaited()
 
@@ -137,7 +138,7 @@ async def test_address_reads_share_retry_handling(
 async def test_transaction_page_failure_does_not_leave_unawaited_enrichment(clients, httpx_mock):
     httpx_mock.add_response(url=COUNT_URL, json={"total": 1})
     httpx_mock.add_response(
-        url=f"{API}/addresses/{ADDRESS}/full-transactions?limit=1&offset=0&resolve_previous_outpoints=light",
+        url=f"{API}/addresses/{ADDRESS}/full-transactions?limit=500&offset=0&resolve_previous_outpoints=light",
         status_code=429,
         headers={"Retry-After": "60"},
     )
@@ -180,7 +181,7 @@ async def test_kns_outage_is_not_an_absent_domain(clients, httpx_mock, status, b
     )
     response = await get_route("/api/resolve/fixture.kas")
     assert response.status_code == 503
-    assert "unavailable" in response.json()["detail"].lower()
+    assert "not available" in response.json()["detail"].lower()
     assert "<html>" not in response.json()["detail"]
 
 
@@ -274,3 +275,49 @@ async def test_absent_primary_name_is_not_an_outage(clients, httpx_mock, status)
         json={"success": False, "error": "Primary name not found"},
     )
     assert await main.kns_client.get_primary_name(ADDRESS) is None
+
+
+async def test_balance_from_our_node_survives_a_provider_limit(clients, httpx_mock, monkeypatch):
+    class Node:
+        async def get_balance(self, address):
+            return 77
+
+    monkeypatch.setattr(main, "node_client", Node())
+    httpx_mock.add_response(url=COUNT_URL, status_code=429, headers={"Retry-After": "300"})
+    httpx_mock.add_response(
+        url=f"https://kasplex.test/v1/krc20/address/{ADDRESS}/tokenlist", status_code=500
+    )
+    httpx_mock.add_response(url=f"https://kns.test/api/v1/primary-name/{ADDRESS}", status_code=404)
+    httpx_mock.add_response(
+        url=re.compile(r"https://kns\.test/api/v1/assets.*"),
+        json={"success": True, "data": {"assets": []}},
+    )
+    body = (await get_route(f"/api/address/{ADDRESS}/details")).json()
+    assert body["balance"] == 77
+    assert body["first_tx_time"] is None
+    assert body["tokens_incomplete"] is True
+
+
+async def test_a_page_with_a_pending_transaction_is_kept_for_a_short_time(clients, httpx_mock):
+    kept = []
+    clients._page_cache.set = lambda key, value, ttl=None: kept.append(ttl)
+    for accepted in (True, False):
+        httpx_mock.add_response(
+            url=re.compile(r".*/full-transactions.*"),
+            json=[{"transaction_id": "a", "is_accepted": accepted, "inputs": [], "outputs": []}],
+        )
+        await clients.get_full_transactions(ADDRESS, limit=100, total=1)
+    assert kept == [None, 60.0]
+
+
+async def test_names_are_asked_once(httpx_mock):
+    kns = KnsClient("https://kns.test")
+    httpx_mock.add_response(
+        url=f"https://kns.test/api/v1/primary-name/{ADDRESS}",
+        status_code=404,
+        json={"success": False, "error": "Primary name not found"},
+    )
+    assert await kns.get_primary_names_batch([ADDRESS]) == {}
+    assert await kns.get_primary_names_batch([ADDRESS]) == {}
+    assert len(httpx_mock.get_requests()) == 1
+    await kns.close()
