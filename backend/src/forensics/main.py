@@ -73,23 +73,33 @@ kcc_client: KccClient
 price_client: PriceClient
 node_client = NodeClient()
 address_names: dict[str, str] = {}
+NAMES_RETRY_SECONDS = 60.0
+
+
+async def _load_address_names() -> None:
+    """Load the public names. The provider can refuse at the start, so try until it answers."""
+    global address_names
+    while True:
+        try:
+            address_names = await client.get_address_names()
+            logger.info("Loaded %d address names", len(address_names))
+            return
+        except Exception as exc:
+            logger.warning("Address names are not loaded, trying again: %r", exc)
+            await asyncio.sleep(NAMES_RETRY_SECONDS)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global client, kns_client, kasplex_client, kcc_client, price_client, address_names
+    global client, kns_client, kasplex_client, kcc_client, price_client
     client = KaspaClient()
     kns_client = KnsClient()
     kasplex_client = KasplexClient()
     kcc_client = KccClient()
     price_client = PriceClient()
-    try:
-        address_names = await client.get_address_names()
-        logger.info("Loaded %d address names", len(address_names))
-    except Exception:
-        logger.warning("Failed to load address names, continuing without them")
-        address_names = {}
+    names_task = asyncio.create_task(_load_address_names())
     yield
+    names_task.cancel()
     await client.close()
     await kns_client.close()
     await kasplex_client.close()
