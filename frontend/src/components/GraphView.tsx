@@ -7,12 +7,18 @@ import { useEffect, useRef, useCallback, useImperativeHandle, forwardRef } from 
 import * as d3 from "d3";
 import { sompiToKas, type AddressGraph, type GraphNode, type GraphEdge } from "@/lib/api";
 import type { TaintMap } from "@/lib/graphAnalysis";
+import { shortId } from "@/lib/analysis";
+import { PALETTE } from "@/lib/gel";
 import type { LayoutType } from "./GraphControls";
+
+const C = {
+  in: PALETTE.in, out: PALETTE.out, other: "#666666", covenant: PALETTE.covenant,
+  ink: PALETTE.ink, named: "#d4d4d1", address: "#8f8f8c", script: "#707070", paper: PALETTE.gel,
+};
 
 export interface GraphViewHandle {
   exportSVG: () => string;
   exportPNG: () => Promise<Blob | null>;
-  applyTimeFilter: (range: [number, number] | null) => void;
   highlightPath: (nodeIds: string[], edgeIds: string[]) => void;
   applyTaint: (taint: TaintMap | null) => void;
   highlightSearch: (query: string) => void;
@@ -25,7 +31,7 @@ interface GraphViewProps {
   onSelectEdge: (edge: GraphEdge | null) => void;
   layout: LayoutType;
   labels: Record<string, string>;
-  protocolFilter: string;
+  activeEdges: Set<string> | null;
 }
 
 interface SimNode extends d3.SimulationNodeDatum {
@@ -43,64 +49,39 @@ interface SimEdge extends d3.SimulationLinkDatum<SimNode> {
   label: string;
 }
 
-function nodeRadius(n: GraphNode): number {
-  if (n.is_center) return 25;
-  if (n.addr_type === "p2sh") return 7;
-  // Scale by balance (sompi). log10 of KAS amount gives a nice 0-8 range for most addresses.
-  const bal = n.balance ?? 0;
-  if (bal > 0) {
-    const kas = bal / 1e8;
-    return Math.max(10, Math.min(30, 8 + Math.log10(kas + 1) * 4));
-  }
-  if (n.name) return 16;
-  return 10;
+/** Area shows the KAS a party exchanged with the searched address. */
+function nodeRadius(n: GraphNode, exchanged: number, largest: number): number {
+  if (n.is_center) return 24;
+  return 6 + 20 * Math.sqrt(exchanged / (largest || 1));
 }
 
 function edgeColor(e: GraphEdge, center: string): string {
-  if (e.target === center) return "#2ff2a8";
-  if (e.source === center) return "#ff4466";
-  return "#556688";
+  if (e.target === center) return C.in;
+  if (e.source === center) return C.out;
+  return C.other;
 }
 
 function nodeColor(n: GraphNode): string {
-  if (n.is_center) return "#2ff2a8";
-  if (n.name) return "#ff9f1a";
-  if (n.addr_type === "p2sh") return "#cc66ff";
-  return "#3366aa";
+  if (n.is_center) return C.ink;
+  if (n.addr_type === "covenant") return C.covenant;
+  if (n.name) return C.named;
+  return n.addr_type === "p2sh" ? C.script : C.address;
 }
 
-function nodeBorderColor(n: GraphNode): string {
-  if (n.is_center) return "#0d4a33";
-  if (n.name) return "#aa6600";
-  if (n.addr_type === "p2sh") return "#6633aa";
-  return "#1a1a2e";
-}
+const PATTERN_LABELS: Record<string, string> = {
+  fan_out: "Five or more outputs", fan_in: "Five or more input addresses", dust: "Dust",
+};
 
-function patternBadge(patterns: string[]): string {
-  if (patterns.includes("peel_chain")) return "⛓";
-  if (patterns.includes("fan_out")) return "⤴";
-  if (patterns.includes("fan_in")) return "⤵";
-  if (patterns.includes("dust")) return "•";
-  return "";
-}
-
-function edgeMatchesProtocol(e: GraphEdge, protocol: string): boolean {
-  if (protocol === "all") return true;
-  // Token-level filter: "krc20:TICKER" matches any krc20 edge tx_type,
-  // and edges with matching ticker (krc20:op:TICKER) if available.
-  const tokenMatch = protocol.match(/^(\w+):([A-Z0-9]+)$/i);
-  if (tokenMatch) {
-    const [, family, ticker] = tokenMatch;
-    return Object.keys(e.tx_types).some((t) => {
-      const parts = t.split(":");
-      return parts[0] === family && parts[2] === ticker;
-    });
-  }
-  return Object.keys(e.tx_types).some((t) => t === protocol || t.startsWith(protocol + ":"));
+/** The style sheet hides minor labels on screen, but does not reach an exported file. */
+function exportCopy(svg: SVGSVGElement): SVGSVGElement {
+  const clone = svg.cloneNode(true) as SVGSVGElement;
+  clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  clone.querySelectorAll(".minor-label").forEach((label) => label.remove());
+  return clone;
 }
 
 const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView(
-  { graph, onSelectNode, onSelectEdge, layout, labels, protocolFilter },
+  { graph, onSelectNode, onSelectEdge, layout, labels, activeEdges },
   ref
 ) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -116,6 +97,8 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
   const minimapSvgRef = useRef<SVGSVGElement | null>(null);
   const minimapTransformRef = useRef<d3.ZoomTransform>(d3.zoomIdentity);
 
+  const labelsRef = useRef(labels);
+  labelsRef.current = labels;
   onSelectNodeRef.current = onSelectNode;
   onSelectEdgeRef.current = onSelectEdge;
 
@@ -144,7 +127,7 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
       mm.append("circle")
         .attr("cx", n.x ?? 0).attr("cy", n.y ?? 0)
         .attr("r", Math.max(vw, vh) * 0.006)
-        .attr("fill", n.data.is_center ? "#2ff2a8" : n.data.addr_type === "p2sh" ? "#cc66ff" : "#6699dd")
+        .attr("fill", nodeColor(n.data))
         .attr("opacity", 0.7);
     }
   }, []);
@@ -161,7 +144,7 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
     mm.append("rect").attr("class", "mm-viewport")
       .attr("x", x0).attr("y", y0)
       .attr("width", x1 - x0).attr("height", y1 - y0)
-      .attr("fill", "none").attr("stroke", "#2ff2a8").attr("stroke-width", (x1 - x0) * 0.008)
+      .attr("fill", "none").attr("stroke", C.ink).attr("stroke-width", (x1 - x0) * 0.008)
       .attr("rx", (x1 - x0) * 0.01).attr("opacity", 0.5);
   }, []);
 
@@ -170,15 +153,13 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
     exportSVG() {
       const svg = svgRef.current;
       if (!svg) return "";
-      const clone = svg.cloneNode(true) as SVGSVGElement;
-      clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+      const clone = exportCopy(svg);
       return new XMLSerializer().serializeToString(clone);
     },
     async exportPNG() {
       const svg = svgRef.current;
       if (!svg) return null;
-      const clone = svg.cloneNode(true) as SVGSVGElement;
-      clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+      const clone = exportCopy(svg);
       const svgData = new XMLSerializer().serializeToString(clone);
       const img = new Image();
       const blob = new Blob([svgData], { type: "image/svg+xml" });
@@ -198,36 +179,10 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
         img.src = url;
       });
     },
-    applyTimeFilter(range) {
-      const svg = svgRef.current;
-      if (!svg) return;
-      const s = d3.select(svg);
-      if (!range) {
-        s.selectAll(".node-group").transition().duration(200).style("opacity", 0.9);
-        s.selectAll(".edge-group").transition().duration(200).style("opacity", 0.6);
-        return;
-      }
-      s.selectAll<SVGGElement, SimEdge>(".edge-group")
-        .transition().duration(200)
-        .style("opacity", (d) => {
-          const e = d.data;
-          return (e.first_seen <= range[1] && e.last_seen >= range[0]) ? 0.6 : 0.03;
-        });
-      const visibleNodes = new Set<string>();
-      edgesDataRef.current.forEach((d) => {
-        const e = d.data;
-        if (e.first_seen <= range[1] && e.last_seen >= range[0]) {
-          visibleNodes.add((d.source as SimNode).id);
-          visibleNodes.add((d.target as SimNode).id);
-        }
-      });
-      s.selectAll<SVGGElement, SimNode>(".node-group")
-        .transition().duration(200)
-        .style("opacity", (d) => visibleNodes.has(d.id) || d.data.is_center ? 0.9 : 0.05);
-    },
     highlightPath(nodeIds, edgeIds) {
       const svg = svgRef.current;
       if (!svg) return;
+      highlightRef.current = "tool"; // hovering must not undo the result
       const s = d3.select(svg);
       const nSet = new Set(nodeIds);
       const eSet = new Set(edgeIds);
@@ -241,6 +196,7 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
     applyTaint(taint) {
       const svg = svgRef.current;
       if (!svg) return;
+      highlightRef.current = taint ? "tool" : null;
       const s = d3.select(svg);
       if (!taint) {
         s.selectAll(".node-group").transition().duration(200).style("opacity", 0.9);
@@ -270,6 +226,7 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
     highlightSearch(query) {
       const svg = svgRef.current;
       if (!svg) return;
+      highlightRef.current = query ? "tool" : null;
       const s = d3.select(svg);
       if (!query) {
         s.selectAll(".node-group").transition().duration(150).style("opacity", 0.9);
@@ -279,7 +236,7 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
       const q = query.toLowerCase();
       const matching = new Set<string>();
       nodesDataRef.current.forEach((n) => {
-        if (n.id.includes(q) || n.data.label.toLowerCase().includes(q) ||
+        if (n.id.includes(q) || labelsRef.current[n.id]?.toLowerCase().includes(q) || n.data.label.toLowerCase().includes(q) ||
             (n.data.name && n.data.name.toLowerCase().includes(q))) {
           matching.add(n.id);
         }
@@ -298,6 +255,7 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
     clearHighlights() {
       const svg = svgRef.current;
       if (!svg) return;
+      highlightRef.current = null;
       const s = d3.select(svg);
       s.selectAll(".node-group").transition().duration(150).style("opacity", 0.9);
       s.selectAll(".edge-group").transition().duration(150).style("opacity", 0.6);
@@ -319,10 +277,10 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
     const matchNode = (d: SimNode): boolean => {
       switch (filter) {
         case "p2pk": return !d.isP2sh && !d.data.is_center;
-        case "p2sh": return d.isP2sh;
+        case "p2sh": return d.data.addr_type === "p2sh";
+        case "covenant": return d.data.addr_type === "covenant";
         case "named": return !!d.data.name;
         case "center": return d.data.is_center;
-        case "peel_chain": return d.data.patterns.includes("peel_chain");
         case "fan_out": return d.data.patterns.includes("fan_out");
         case "fan_in": return d.data.patterns.includes("fan_in");
         case "dust": return d.data.patterns.includes("dust");
@@ -331,9 +289,9 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
     };
     const matchEdge = (d: SimEdge): boolean => {
       switch (filter) {
-        case "incoming": return d.color === "#2ff2a8";
-        case "outgoing": return d.color === "#ff4466";
-        case "other": return d.color === "#556688";
+        case "incoming": return d.color === C.in;
+        case "outgoing": return d.color === C.out;
+        case "other": return d.color === C.other;
         case "change": return d.data.is_change;
         default: {
           const src = d.source as SimNode;
@@ -376,19 +334,18 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
       .append("svg")
       .attr("width", width)
       .attr("height", height)
-      .style("background", "#060810")
-      .style("border-radius", "0.5rem");
+      .style("background", C.paper);
 
     svgRef.current = svg.node();
 
     // Arrow markers
     svg.append("defs").selectAll("marker")
-      .data(["#2ff2a8", "#ff4466", "#556688"])
+      .data([C.in, C.out, C.other])
       .join("marker")
       .attr("id", (d) => `arrow-${d.replace("#", "")}`)
       .attr("viewBox", "0 -4 8 8")
       .attr("refX", 8).attr("refY", 0)
-      .attr("markerWidth", 6).attr("markerHeight", 6)
+      .attr("markerWidth", 9).attr("markerHeight", 9).attr("markerUnits", "userSpaceOnUse")
       .attr("orient", "auto")
       .append("path").attr("d", "M0,-4L8,0L0,4").attr("fill", (d) => d);
 
@@ -408,11 +365,18 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
     // Filter self-loops
     const filteredEdges = graph.edges.filter((e) => e.source !== e.target);
 
+    const exchanged = new Map<string, number>();
+    for (const e of filteredEdges) {
+      const other = e.source === graph.center ? e.target : e.target === graph.center ? e.source : null;
+      if (other) exchanged.set(other, (exchanged.get(other) ?? 0) + e.total_amount);
+    }
+    const largest = Math.max(0, ...exchanged.values());
+
     const nodes: SimNode[] = graph.nodes.map((n) => ({
       id: n.id,
       data: n,
-      radius: nodeRadius(n),
-      isP2sh: n.addr_type === "p2sh",
+      radius: nodeRadius(n, exchanged.get(n.id) ?? 0, largest),
+      isP2sh: n.addr_type !== "p2pk",
       ...(n.is_center ? { fx: width / 2, fy: height / 2 } : {}),
     }));
     const nodeMap = new Map(nodes.map((n) => [n.id, n]));
@@ -423,7 +387,7 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
       target: nodeMap.get(e.target)!,
       data: e,
       color: edgeColor(e, graph.center),
-      width: Math.max(1.5, Math.min(6, Math.log10(e.total_amount / 1e8 + 1) * 2.5)),
+      width: 1 + 4 * Math.sqrt(Math.min(1, e.total_amount / (largest || 1))),
       label: sompiToKas(e.total_amount),
     }));
 
@@ -437,7 +401,6 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
       .on("click", (event, d) => {
         event.stopPropagation();
         onSelectEdgeRef.current(d.data);
-        onSelectNodeRef.current(null);
       });
 
     const edgeLines = edgeGroup.append("line")
@@ -445,11 +408,12 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
       .attr("stroke-width", (d) => d.width)
       .attr("marker-end", (d) => `url(#arrow-${d.color.replace("#", "")})`);
 
-    edgeGroup.append("text")
+    // Label only the largest flows. The rest show their amount in the details panel.
+    const labelled = new Set([...edges].sort((a, b) => b.data.total_amount - a.data.total_amount).slice(0, 14));
+    edgeGroup.filter((d) => labelled.has(d)).append("text")
       .text((d) => d.label)
-      .attr("font-size", "7px").attr("font-family", "Victor Mono, JetBrains Mono, monospace")
-      .attr("fill", "#8888a0").attr("text-anchor", "middle").attr("dy", -6)
-      .style("paint-order", "stroke").style("stroke", "#060810").style("stroke-width", "3px")
+      .attr("font-size", "11px").attr("fill", C.ink).attr("text-anchor", "middle").attr("dy", -6)
+      .style("paint-order", "stroke").style("stroke", C.paper).style("stroke-width", "4px")
       .style("pointer-events", "none")
       .attr("class", "edge-label");
 
@@ -458,6 +422,7 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
       .selectAll<SVGGElement, SimNode>("g").data(nodes).join("g")
       .attr("class", "node-group").style("opacity", 0.9).style("cursor", "pointer")
       .on("mouseenter", (_event, d) => {
+        if (highlightRef.current) return;
         edgeGroup.transition().duration(150)
           .style("opacity", (e) => {
             const src = (e.source as SimNode).id;
@@ -467,13 +432,8 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
       })
       .on("mouseleave", () => {
         if (!highlightRef.current) {
-          const pf = protocolFilterRef.current;
-          if (pf === "all") {
-            edgeGroup.transition().duration(150).style("opacity", 0.6);
-          } else {
-            edgeGroup.transition().duration(150)
-              .style("opacity", (e) => edgeMatchesProtocol(e.data, pf) ? 0.8 : 0.04);
-          }
+          edgeGroup.transition().duration(150)
+            .style("opacity", (e) => !activeEdgesRef.current || activeEdgesRef.current.has(e.id) ? 0.6 : 0.04);
         }
       });
 
@@ -507,35 +467,33 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
           .attr("x", -s / 2).attr("y", -s / 2)
           .attr("transform", "rotate(45)")
           .attr("fill", nodeColor(d.data))
-          .attr("stroke", nodeBorderColor(d.data)).attr("stroke-width", 2).attr("rx", 1);
+          .attr("stroke", C.paper).attr("stroke-width", 2);
       } else {
         el.append("circle").attr("class", "node-shape")
           .attr("r", d.radius)
           .attr("fill", nodeColor(d.data))
-          .attr("stroke", nodeBorderColor(d.data))
-          .attr("stroke-width", d.data.is_center ? 3 : d.data.name ? 2.5 : 2);
+          .attr("stroke", C.paper).attr("stroke-width", 2);
       }
-      // Pattern badge
-      const badge = patternBadge(d.data.patterns);
-      if (badge) {
-        el.append("text").text(badge)
-          .attr("font-size", "10px").attr("text-anchor", "middle")
-          .attr("dy", -d.radius - 4).style("pointer-events", "none");
+      if (d.data.patterns.length) {
+        el.append("circle").attr("r", d.radius + 4).attr("fill", "none")
+          .attr("stroke", nodeColor(d.data)).attr("stroke-dasharray", "2 3")
+          .append("title").text(d.data.patterns.map((p) => PATTERN_LABELS[p] ?? p).join(", "));
       }
     });
 
-    // Labels (with community labels override)
+    // Labels (with community labels override). Smaller unnamed parties show theirs on hover.
+    const prominent = new Set([...nodes].sort((a, b) => b.radius - a.radius).slice(0, 18).map((n) => n.id));
     nodeGroup.append("text")
-      .text((d) => labels[d.id] || d.data.label)
-      .attr("font-size", (d) => d.data.is_center ? "11px" : d.data.name ? "10px" : d.isP2sh ? "7px" : "9px")
-      .attr("font-family", "Victor Mono, JetBrains Mono, monospace")
-      .attr("font-weight", (d) => (d.data.is_center || d.data.name) ? "bold" : "normal")
-      .attr("fill", (d) => labels[d.id] ? "#ff66aa" : (d.data.is_center || d.data.name) ? "#ffffff" : "#c0c0d0")
+      .classed("minor-label", (d) => !prominent.has(d.id) && !d.data.name && !labels[d.id] && d.data.addr_type !== "covenant")
+      .text((d) => labels[d.id] || d.data.name || (d.data.is_center ? "This address" : shortId(d.id)))
+      .attr("font-size", "11px")
+      .attr("font-weight", (d) => (d.data.is_center || d.data.name || labels[d.id]) ? 600 : 400)
+      .attr("fill", C.ink)
       .attr("text-anchor", "middle")
       .attr("dy", (d) => d.radius + 14)
       .style("paint-order", "stroke")
-      .style("stroke", "#060810")
-      .style("stroke-width", (d) => d.data.is_center ? "3px" : "2px")
+      .style("stroke", C.paper)
+      .style("stroke-width", "4px")
       .style("pointer-events", "none");
 
     svg.on("click", () => { onSelectNodeRef.current(null); onSelectEdgeRef.current(null); });
@@ -549,17 +507,18 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
 
     if (layout === "radial") {
       simulation.force("center", null);
-      simulation.force("radial", d3.forceRadial<SimNode>(200, width / 2, height / 2)
-        .strength((d) => d.data.is_center ? 0 : 0.3));
+      simulation.force("radial", d3.forceRadial<SimNode>(Math.max(220, (nodes.length * 52) / (2 * Math.PI)), width / 2, height / 2)
+        .strength((d) => d.data.is_center ? 0 : 0.9));
     } else {
-      simulation.force("center", d3.forceCenter(width / 2, height / 2));
-      simulation.force("radial", null);
+      // A weak pull keeps parties without a visible link in the frame.
+      simulation.force("x", d3.forceX(width / 2).strength(0.07));
+      simulation.force("y", d3.forceY(height / 2).strength(0.07));
     }
 
     simulationRef.current = simulation;
 
     let tickCount = 0;
-    simulation.on("tick", () => {
+    const draw = () => {
       edgeLines
         .attr("x1", (d) => (d.source as SimNode).x!)
         .attr("y1", (d) => (d.source as SimNode).y!)
@@ -580,20 +539,41 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
         .attr("y", (d) => ((d.source as SimNode).y! + (d.target as SimNode).y!) / 2);
       nodeGroup.attr("transform", (d) => `translate(${d.x},${d.y})`);
       if (++tickCount % 5 === 0) updateMinimap();
-    });
-
-    simulation.on("end", () => {
+    };
+    const fit = () => {
+      const bounds = (g.node() as SVGGElement).getBBox();
+      if (!bounds.width) return;
+      const pad = 28;
+      const legend = 48;
+      const scale = Math.min(width / (bounds.width + pad * 2), (height - legend) / (bounds.height + pad * 2), 1.5);
+      const tx = width / 2 - (bounds.x + bounds.width / 2) * scale;
+      const ty = (height - legend) / 2 - (bounds.y + bounds.height / 2) * scale;
+      svg.call(zoom.transform, d3.zoomIdentity.translate(tx, ty).scale(scale));
       updateMinimap();
       updateMinimapViewport(width, height);
-      const bounds = (g.node() as SVGGElement).getBBox();
-      const pad = 60;
-      const scale = Math.min(width / (bounds.width + pad * 2), height / (bounds.height + pad * 2), 1.5);
-      const tx = width / 2 - (bounds.x + bounds.width / 2) * scale;
-      const ty = height / 2 - (bounds.y + bounds.height / 2) * scale;
-      svg.transition().duration(500).call(zoom.transform, d3.zoomIdentity.translate(tx, ty).scale(scale));
+    };
+
+    // Settle before the first paint so that the network opens still and in frame.
+    simulation.stop().tick(nodes.length > 400 ? 60 : 260);
+    draw();
+    fit();
+    simulation.on("tick", draw);
+
+    // Keep the network centered when the details panel changes the available width.
+    let shownWidth = width;
+    const resize = new ResizeObserver(([entry]) => {
+      const next = entry.contentRect.width;
+      if (!next || next === shownWidth) return;
+      svg.attr("width", next);
+      const view = d3.zoomTransform(svg.node()!);
+      svg.call(zoom.transform, d3.zoomIdentity.translate(view.x + (next - shownWidth) / 2, view.y).scale(view.k));
+      shownWidth = next;
+      updateMinimapViewport(next, height);
     });
+    resize.observe(container);
 
     return () => {
+      resize.disconnect();
       simulation.stop();
       simulationRef.current = null;
       d3.select(container).select("svg").remove();
@@ -601,64 +581,44 @@ const GraphView = forwardRef<GraphViewHandle, GraphViewProps>(function GraphView
     };
   }, [graph, layout, labels, updateMinimap, updateMinimapViewport]);
 
-  // Apply protocol filter
-  const protocolFilterRef = useRef(protocolFilter);
-  protocolFilterRef.current = protocolFilter;
+  // During playback, dim everything that has not happened yet.
+  const activeEdgesRef = useRef(activeEdges);
+  activeEdgesRef.current = activeEdges;
 
   useEffect(() => {
     const svg = svgRef.current;
-    if (!svg || !graph) return;
-    const s = d3.select(svg);
-    if (protocolFilter === "all") {
-      s.selectAll(".node-group").transition().duration(200).style("opacity", 0.9);
-      s.selectAll(".edge-group").transition().duration(200).style("opacity", 0.6);
-      return;
-    }
-    const visibleNodes = new Set<string>();
-    edgesDataRef.current.forEach((d) => {
-      if (edgeMatchesProtocol(d.data, protocolFilter)) {
-        visibleNodes.add((d.source as SimNode).id);
-        visibleNodes.add((d.target as SimNode).id);
-      }
-    });
-    s.selectAll<SVGGElement, SimEdge>(".edge-group")
-      .transition().duration(200)
-      .style("opacity", (d) => edgeMatchesProtocol(d.data, protocolFilter) ? 0.8 : 0.04);
-    s.selectAll<SVGGElement, SimNode>(".node-group")
-      .transition().duration(200)
-      .style("opacity", (d) => visibleNodes.has(d.id) || d.data.is_center ? 0.9 : 0.06);
-  }, [protocolFilter, graph]);
+    if (!svg) return;
+    const reached = new Set(edgesDataRef.current.filter((d) => !activeEdges || activeEdges.has(d.id))
+      .flatMap((d) => [(d.source as SimNode).id, (d.target as SimNode).id]));
+    d3.select(svg).selectAll<SVGGElement, SimEdge>(".edge-group")
+      .style("opacity", (d) => (!activeEdges || activeEdges.has(d.id) ? 0.6 : 0.03));
+    d3.select(svg).selectAll<SVGGElement, SimNode>(".node-group")
+      .style("opacity", (d) => (!activeEdges || reached.has(d.id) || d.data.is_center ? 0.9 : 0.05));
+  }, [activeEdges]);
 
   return (
-    <div className="w-full h-full relative">
-      <div ref={containerRef} className="w-full h-full rounded-lg graph-container" />
+    <div className="graph">
+      <div ref={containerRef} className="graph-canvas" />
       {/* Legend */}
       {graph && (
-        <div className="absolute bottom-3 left-3 flex gap-1 text-[10px] text-[var(--color-text-muted)] graph-legend px-2 py-1.5 flex-wrap max-w-[600px]">
-          {[
-            { key: "incoming", swatch: <span className="w-3 h-0.5 bg-[#2ff2a8] inline-block rounded" />, label: "In" },
-            { key: "outgoing", swatch: <span className="w-3 h-0.5 bg-[#ff4466] inline-block rounded" />, label: "Out" },
-            { key: "other", swatch: <span className="w-3 h-0.5 bg-[#556688] inline-block rounded" />, label: "Other" },
-            { key: "p2pk", swatch: <span className="w-2.5 h-2.5 bg-[#3366aa] inline-block rounded-full" />, label: "P2PK" },
-            { key: "p2sh", swatch: <span className="w-2.5 h-2.5 bg-[#cc66ff] inline-block rotate-45" />, label: "P2SH" },
-            { key: "named", swatch: <span className="w-2.5 h-2.5 bg-[#ff9f1a] inline-block rounded-full" />, label: "Named" },
-            { key: "center", swatch: <span className="w-2.5 h-2.5 bg-[#2ff2a8] inline-block rounded-full" />, label: "Center" },
-            { key: "peel_chain", swatch: <span className="inline-block">⛓</span>, label: "Peel" },
-            { key: "fan_out", swatch: <span className="inline-block">⤴</span>, label: "Fan-out" },
-            { key: "fan_in", swatch: <span className="inline-block">⤵</span>, label: "Fan-in" },
-          ].map(({ key, swatch, label }) => (
-            <button key={key} onClick={() => highlightByFilter(key)}
-              className="legend-btn flex items-center gap-1 text-[10px]">
-              {swatch}
-              {label}
+        <div className="graph-legend" role="group" aria-label="Highlight">
+          {([
+            ["incoming", "Received", C.in, "line"], ["outgoing", "Sent", C.out, "line"],
+            ["other", "Between others", C.other, "line"], ["covenant", "Covenant", C.covenant, "diamond"],
+            ["p2sh", "Script address", C.script, "diamond"], ["named", "Named", C.named, "dot"],
+            ["fan_out", PATTERN_LABELS.fan_out, C.address, "ring"], ["fan_in", PATTERN_LABELS.fan_in, C.address, "ring"],
+          ] as const).filter(([key]) => !["fan_out", "fan_in"].includes(key)
+            || graph.nodes.some((n) => n.patterns.includes(key))).map(([key, label, color, shape]) => (
+            <button key={key} onClick={() => highlightByFilter(key)}>
+              <span className={`swatch swatch-${shape}`} style={{ color }} aria-hidden="true" />{label}
             </button>
           ))}
         </div>
       )}
       {/* Minimap — D3-managed, updates on simulation tick */}
       {graph && (
-        <div className="absolute top-3 right-3 w-[140px] h-[90px] minimap">
-          <svg ref={minimapSvgRef} className="w-full h-full" preserveAspectRatio="xMidYMid meet" />
+        <div className="minimap" aria-hidden="true">
+          <svg ref={minimapSvgRef} preserveAspectRatio="xMidYMid meet" />
         </div>
       )}
     </div>
