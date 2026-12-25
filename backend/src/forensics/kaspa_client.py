@@ -30,6 +30,10 @@ TOKEN_PAGE = 50
 KCC_CACHE_TTL = 3600.0  # 1 hour — tokens are registered rarely
 KCC_RETRY_TTL = 60.0  # after a failed registry request
 OPLIST_CACHE_TTL = 300.0  # 5 min — new ops may appear for active addresses
+OPS_MAX_PAGES = 50
+OPS_WAIT_SECONDS = 10.0
+OPS_BEFORE_MS = 3_600_000  # the list is not strictly in time order
+OPS_AFTER_MS = 86_400_000  # a reveal can come later than its commit
 RATE_LIMIT_RETRIES = 2
 MAX_RETRY_DELAY = 5.0
 
@@ -348,62 +352,43 @@ class KasplexClient:
             if int(t.get("balance", "0")) > 0
         ]
 
-    async def get_operations(self, address: str, max_pages: int = 50) -> dict[str, str]:
-        """Get KRC20 operations by address. Returns {reveal_tx_hash: "krc20:op:tick"} mapping.
+    async def get_operations(self, address: str, since: int, until: int) -> dict[str, str]:
+        """KRC20 operations of a period (unix ms) as {reveal_tx_hash: "krc20:op:tick"}.
 
-        Uses cursor-based pagination to fetch all operations. The Kasplex oplist
-        endpoint returns a "next" cursor for pagination.
+        The list is newest first, so pages are read only until they are older than the period.
         """
         cache_key = f"ops:{address}"
-        cached = self._ops_cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        ops: dict[str, str] = {}
-        cursor: str | None = None
-
+        # Operations by hash as (label, time), the next cursor, and the time reached.
+        ops, cursor, reached = self._ops_cache.get(cache_key) or ({}, "", math.inf)
+        since -= OPS_BEFORE_MS
+        until += OPS_AFTER_MS
         try:
-            for _ in range(max_pages):
-                params: dict[str, str | int] = {"address": address, "limit": 50}
-                if cursor:
-                    params["next"] = cursor
-
-                resp = await self._client.get("/v1/krc20/oplist", params=params)
-                if resp.status_code != 200:
-                    logger.warning(
-                        "Kasplex oplist returned %d for %s", resp.status_code, address[:20]
-                    )
-                    break
-
-                data = resp.json()
-                results = data.get("result", []) or []
-
-                for item in results:
-                    hash_rev = item.get("hashRev", "").lower()
-                    op = item.get("op", "")
-                    tick = item.get("tick", "")
-                    if hash_rev and op:
-                        ops[hash_rev] = f"krc20:{op}" + (f":{tick}" if tick else "")
-
-                cursor = data.get("next")
-                if not cursor or not results:
-                    break
-
-            if cursor and results:
-                logger.warning(
-                    "Kasplex oplist truncated at %d ops for %s (max_pages=%d reached)",
-                    len(ops),
-                    address[:20],
-                    max_pages,
-                )
-            else:
-                logger.debug("Loaded %d KRC20 ops for %s", len(ops), address[:20])
+            async with asyncio.timeout(OPS_WAIT_SECONDS):
+                for _ in range(OPS_MAX_PAGES):
+                    if reached < since or cursor is None:
+                        break
+                    params: dict[str, str | int] = {"address": address, "limit": 50}
+                    if cursor:
+                        params["next"] = cursor
+                    resp = await self._client.get("/v1/krc20/oplist", params=params)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    page = data.get("result") or []
+                    ops = dict(ops)
+                    for item in page:
+                        hash_rev, op, tick = (item.get(k) or "" for k in ("hashRev", "op", "tick"))
+                        when = int(item.get("mtsAdd") or until)
+                        reached = min(reached, when)
+                        if hash_rev and op:
+                            label = f"krc20:{op}" + (f":{tick}" if tick else "")
+                            ops[hash_rev.lower()] = (label, when)
+                    cursor = (data.get("next") or None) if page else None
+                    self._ops_cache.set(cache_key, (ops, cursor, reached))
+                else:
+                    logger.warning("KRC20 operations of %s are not all read", address[:20])
         except Exception:
             logger.warning("Failed to fetch KRC20 ops for %s", address[:20], exc_info=True)
-
-        if ops:
-            self._ops_cache.set(cache_key, ops)
-        return ops
+        return {h: label for h, (label, when) in ops.items() if since <= when <= until}
 
     async def close(self):
         await self._client.aclose()
