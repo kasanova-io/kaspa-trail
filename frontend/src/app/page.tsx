@@ -1,657 +1,764 @@
-// ABOUTME: Main page for Kaspa forensics — address search and graph visualization.
-// ABOUTME: Wires graph controls, tool modes, animation, export, cases, labels, and price data.
+// ABOUTME: Main page: one timeline that drives the parties, transactions, network and covenant views.
+// ABOUTME: Holds the loaded graph, the shared time range and filters, and saved cases.
 
 "use client";
 
-import { useState, useCallback, useEffect, useRef } from "react";
-import AddressSearch from "@/components/AddressSearch";
-import GraphView, { type GraphViewHandle } from "@/components/GraphView";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import AddressSearch, { TX_ID_RE } from "@/components/AddressSearch";
+import Counterparties from "@/components/Counterparties";
+import CovenantView, { type CovenantEntry } from "@/components/CovenantView";
 import GraphControls, { type LayoutType, type ToolMode } from "@/components/GraphControls";
-import InfoPanel from "@/components/InfoPanel";
-import TxList from "@/components/TxList";
+import GraphView, { type GraphViewHandle } from "@/components/GraphView";
+import Icon from "@/components/Icon";
+import InfoPanel, { Holdings, type Selection } from "@/components/InfoPanel";
+import Menu from "@/components/Menu";
+import SampleGel from "@/components/SampleGel";
+import Timeline from "@/components/Timeline";
+import TxList, { hiddenText } from "@/components/TxList";
 import {
-  fetchAddressGraph,
-  fetchPriceRange,
-  resolveDomain,
-  isKnsDomain,
-  sompiToKas,
-  type AddressGraph,
-  type GraphNode,
-  type GraphEdge,
-  type PricePoint,
+  balanceHistory, COVENANT_PREFIX, edgesFromTransactions, involves, largestParties, listCounterparties,
+  matchesTx, mergeGraphs, nextOffset, networkOf, paymentsOf, shortId, summarizeCovenants, type TimeRange,
+} from "@/lib/analysis";
+import {
+  fetchAddressDetails, fetchAddressGraph, fetchCurrentPrice, fetchPriceRange, fetchTransactionCovenants, fetchUnspent, isKnsDomain,
+  resolveDomain, sompiToKasNum,
+  type AddressDetails, type AddressGraph, type GraphEdge, type GraphNode, type PricePoint, type TxSummary, type UnspentPayment,
 } from "@/lib/api";
-import {
-  findShortestPath,
-  computeForwardTaint,
-  getTimeRange,
-} from "@/lib/graphAnalysis";
-import { getLabels, listCases, createCase, saveCase, deleteCase, type SavedCase } from "@/lib/caseStore";
+import { createCase, deleteCase, getLabels, listCases, normalizeGraph, saveCase, type SavedCase } from "@/lib/caseStore";
+import { formatDate, formatDateTime, formatKas, formatUsd, PROTOCOLS } from "@/lib/format";
+import { computeForwardTaint, findShortestPath } from "@/lib/graphAnalysis";
 
-function getInputFromHash(): string {
-  if (typeof window === "undefined") return "";
-  const hash = window.location.hash.slice(1);
-  if (hash.startsWith("kaspa:")) return hash;
-  if (isKnsDomain(hash)) return hash;
-  return "";
+type Tab = "parties" | "transactions" | "network" | "covenants";
+
+const FIRST_PAGE = 100;
+const NEXT_PAGE = 500;
+const NETWORK_LIMIT = 60;
+const DAY = 86_400_000;
+const PLAY_MS = 9000;
+const EXAMPLE = {
+  name: "Kaspa Dollar donations",
+  address: "kaspa:qpy0rvs9mkfa66vnhre4dwsc4c0nu8jhvk0jlfzvq7x8pejjezpujpyrwecl6",
+};
+
+function readHash(): string {
+  let hash = "";
+  try { hash = decodeURIComponent(window.location.hash.slice(1)); } catch { /* not a valid link */ }
+  return hash.startsWith("kaspa:") || isKnsDomain(hash) || TX_ID_RE.test(hash) ? hash : "";
+}
+
+function message(err: unknown, fallback: string): string {
+  // A TypeError is a failed connection, and its text ("Failed to fetch") does not help the user.
+  return err instanceof Error && !(err instanceof TypeError) ? err.message : fallback;
 }
 
 export default function Home() {
   const graphRef = useRef<GraphViewHandle>(null);
+  const requestRef = useRef(0);
 
+  const [query, setQuery] = useState("");
   const [graph, setGraph] = useState<AddressGraph | null>(null);
+  const [details, setDetails] = useState<AddressDetails | null>(null);
+  const [detailsFailed, setDetailsFailed] = useState(false);
+  /** Balance stored with a saved case. Undefined for a live address. */
+  const [caseBalance, setCaseBalance] = useState<number | null | undefined>(undefined);
+  const [traced, setTraced] = useState<{ txId: string; time: number; covenants: CovenantEntry[] } | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [unspent, setUnspent] = useState<UnspentPayment[]>([]);
+  const [expanding, setExpanding] = useState(false);
+  const [expandError, setExpandError] = useState<{ id: string; text: string } | null>(null);
+  const [openedCase, setOpenedCase] = useState<{ name: string; saved: number } | null>(null);
   const [error, setError] = useState("");
-  const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
-  const [selectedEdge, setSelectedEdge] = useState<GraphEdge | null>(null);
-  const [rightTab, setRightTab] = useState<"inspect" | "txs" | "cases">("inspect");
-  const [currentAddress, setCurrentAddress] = useState("");
+  const [prices, setPrices] = useState<PricePoint[]>([]);
+  const [currentPrice, setCurrentPrice] = useState<number | null>(null);
+  const [labels, setLabels] = useState<Record<string, string>>({});
+  const [cases, setCases] = useState<SavedCase[]>([]);
 
-  // Controls state
+  const [tab, setTab] = useState<Tab>("parties");
+  const [range, setRange] = useState<TimeRange | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [protocol, setProtocol] = useState("all");
+  const [party, setParty] = useState<string | null>(null);
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const [covenant, setCovenant] = useState<string | null>(null);
+  const [covenantSeed, setCovenantSeed] = useState<string | null>(null);
+
   const [layout, setLayout] = useState<LayoutType>("force");
   const [toolMode, setToolMode] = useState<ToolMode>("select");
-  const [searchQuery, setSearchQuery] = useState("");
-  const [prices, setPrices] = useState<PricePoint[]>([]);
-  const [labels, setLabels] = useState<Record<string, string>>({});
-
-  // Animation state
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [animationProgress, setAnimationProgress] = useState(100);
-  const animationRef = useRef<number | null>(null);
-  const timeRangeRef = useRef<[number, number] | null>(null);
-
-  // Progressive loading
-  const [loadingMore, setLoadingMore] = useState(false);
-
-  // Tx type filter
-  const [txTypeFilter, setTxTypeFilter] = useState("all");
-  const [tokenFilter, setTokenFilter] = useState("all");
-
-  // Path-finding state
   const [pathSource, setPathSource] = useState<string | null>(null);
+  const [toolResult, setToolResult] = useState("");
+  const [nodeSearch, setNodeSearch] = useState("");
+  const [showAll, setShowAll] = useState(false);
+  const [added, setAdded] = useState<string[]>([]);
 
-  // Cases
-  const [cases, setCases] = useState<SavedCase[]>([]);
-  const [caseName, setCaseName] = useState("");
-
-  // Load labels from localStorage
   useEffect(() => {
     setLabels(getLabels());
-  }, []);
-
-  const refreshLabels = useCallback(() => {
-    setLabels(getLabels());
-  }, []);
-
-  // Load cases
-  useEffect(() => {
     setCases(listCases());
+    fetchCurrentPrice().then(setCurrentPrice).catch(() => {});
   }, []);
 
-  // Fetch prices when graph loads
-  useEffect(() => {
-    if (!graph) { setPrices([]); return; }
-    const range = getTimeRange(graph.edges);
-    timeRangeRef.current = range;
-    if (!range) return;
-    fetchPriceRange(range[0], range[1])
-      .then(setPrices)
-      .catch(() => setPrices([]));
-  }, [graph]);
-
-  // Search highlighting
-  useEffect(() => {
-    if (!graphRef.current) return;
-    if (searchQuery.length > 2) {
-      graphRef.current.highlightSearch(searchQuery);
-    } else if (searchQuery.length === 0) {
-      graphRef.current.clearHighlights();
-    }
-  }, [searchQuery]);
-
-  // Animation playback
-  useEffect(() => {
-    if (!isPlaying || !timeRangeRef.current || !graphRef.current) return;
-    let progress = animationProgress;
-    const step = () => {
-      progress += 0.3;
-      if (progress >= 100) {
-        progress = 100;
-        setIsPlaying(false);
-      }
-      setAnimationProgress(progress);
-      const range = timeRangeRef.current!;
-      const cutoff = range[0] + (range[1] - range[0]) * (progress / 100);
-      graphRef.current?.applyTimeFilter([range[0], cutoff]);
-      if (progress < 100) {
-        animationRef.current = requestAnimationFrame(step);
-      }
-    };
-    animationRef.current = requestAnimationFrame(step);
-    return () => {
-      if (animationRef.current) cancelAnimationFrame(animationRef.current);
-    };
-  }, [isPlaying]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const handleProgressChange = useCallback((pct: number) => {
-    setAnimationProgress(pct);
-    setIsPlaying(false);
-    if (!timeRangeRef.current || !graphRef.current) return;
-    if (pct >= 100) {
-      graphRef.current.applyTimeFilter(null);
-    } else {
-      const range = timeRangeRef.current;
-      const cutoff = range[0] + (range[1] - range[0]) * (pct / 100);
-      graphRef.current.applyTimeFilter([range[0], cutoff]);
-    }
-  }, []);
-
-  const handleTogglePlay = useCallback(() => {
-    setIsPlaying((p) => {
-      if (!p && animationProgress >= 100) setAnimationProgress(0);
-      return !p;
-    });
-  }, [animationProgress]);
-
-  const loadGraph = useCallback(async (input: string, txLimit?: number, txOffset?: number) => {
-    setLoading(true);
-    setError("");
-    setSelectedNode(null);
-    setSelectedEdge(null);
-    setCurrentAddress(input);
+  const resetView = useCallback(() => {
+    setTab("parties");
+    setRange(null);
+    setPlaying(false);
+    setProtocol("all");
+    setParty(null);
+    setSelection(null);
+    setCovenant(null);
+    setCovenantSeed(null);
     setToolMode("select");
     setPathSource(null);
-    setAnimationProgress(100);
-    setIsPlaying(false);
-    try {
-      let address = input;
-      if (isKnsDomain(input)) {
-        const resolved = await resolveDomain(input);
-        address = resolved.address;
-      }
-      const data = await fetchAddressGraph(address, txLimit, txOffset);
-      setGraph(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Unknown error");
-      setGraph(null);
-    } finally {
-      setLoading(false);
-    }
+    setToolResult("");
+    setNodeSearch("");
+    setShowAll(false);
+    setAdded([]);
   }, []);
 
-  const handleSearch = useCallback(
-    (input: string) => {
-      window.history.pushState(null, "", `#${input}`);
-      loadGraph(input, 100);
-    },
-    [loadGraph]
-  );
-
-  const handleExpandNode = useCallback(
-    async (address: string) => {
-      if (!graph) return;
-      setLoading(true);
-      setError("");
-      try {
-        const expansion = await fetchAddressGraph(address);
-        const existingNodeIds = new Set(graph.nodes.map((n) => n.id));
-        const existingEdgeIds = new Set(graph.edges.map((e) => e.id));
-        const newNodes = expansion.nodes.filter((n) => !existingNodeIds.has(n.id));
-        const newEdges = expansion.edges.filter((e) => !existingEdgeIds.has(e.id));
-        setGraph({
-          ...graph,
-          nodes: [...graph.nodes, ...newNodes],
-          edges: [...graph.edges, ...newEdges],
-          transactions: [...graph.transactions, ...expansion.transactions],
-        });
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Expansion failed");
-      } finally {
-        setLoading(false);
-      }
-    },
-    [graph]
-  );
-
-  const handleLoadMore = useCallback(async () => {
-    if (!graph || loadingMore) return;
-    setLoadingMore(true);
+  const load = useCallback(async (input: string) => {
+    const request = ++requestRef.current;
+    const current = () => requestRef.current === request;
+    setQuery(input);
+    setLoading(true);
+    setError("");
+    setGraph(null);
+    setDetails(null);
+    setDetailsFailed(false);
+    setTraced(null);
+    setCaseBalance(undefined);
+    setOpenedCase(null);
+    setUnspent([]);
+    resetView();
     try {
-      const data = await fetchAddressGraph(graph.center, 500, graph.tx_loaded);
-      const existingNodeIds = new Set(graph.nodes.map((n) => n.id));
-      const existingEdgeIds = new Set(graph.edges.map((e) => e.id));
-      const newNodes = data.nodes.filter((n) => !existingNodeIds.has(n.id));
-      const newEdges = data.edges.filter((e) => !existingEdgeIds.has(e.id));
-      // Merge krc20_tokens from new batch
-      const mergedTokens = Array.from(new Set([...graph.krc20_tokens, ...data.krc20_tokens])).sort();
-      setGraph({
-        ...graph,
-        nodes: [...graph.nodes, ...newNodes],
-        edges: [...graph.edges, ...newEdges],
-        transactions: [...graph.transactions, ...data.transactions],
-        tx_loaded: graph.tx_loaded + data.tx_loaded,
-        krc20_tokens: mergedTokens,
-      });
+      if (TX_ID_RE.test(input)) {
+        const found = await fetchTransactionCovenants(input);
+        if (!current()) return;
+        if (found.covenants.length === 0) throw new Error("This transaction does not use a covenant. Enter an address to see its payments.");
+        setTraced({
+          txId: input, time: found.block_time,
+          covenants: found.covenants.map((c) => ({ covenant_id: c.covenant_id, name: c.name, seedTx: input })),
+        });
+        return;
+      }
+      const address = isKnsDomain(input) ? (await resolveDomain(input)).address : input;
+      // Both start together, so the balance and the transactions are from the same moment.
+      fetchAddressDetails(address).then((d) => { if (current()) setDetails(d); }).catch(() => { if (current()) setDetailsFailed(true); });
+      const data = await fetchAddressGraph(address, FIRST_PAGE);
+      if (!current()) return;
+      setGraph(data);
+      if (data.tx_total > data.tx_loaded) fetchUnspent(address).then((u) => { if (current()) setUnspent(u); }).catch(() => {});
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load more");
+      if (current()) setError(message(err, "The lookup failed. Try again."));
+    } finally {
+      if (current()) setLoading(false);
+    }
+  }, [resetView]);
+
+  const retryDetails = () => {
+    if (!graph) return;
+    const request = requestRef.current;
+    setDetailsFailed(false);
+    fetchAddressDetails(graph.center)
+      .then((d) => { if (requestRef.current === request) setDetails(d); })
+      .catch(() => { if (requestRef.current === request) setDetailsFailed(true); });
+  };
+
+  const open = useCallback((input: string) => {
+    window.history.pushState(null, "", `#${input}`);
+    window.scrollTo(0, 0);
+    load(input);
+  }, [load]);
+
+  const goHome = useCallback(() => {
+    requestRef.current += 1;
+    setQuery("");
+    setGraph(null);
+    setTraced(null);
+    setLoading(false);
+    setError("");
+  }, []);
+
+  useEffect(() => {
+    const follow = () => { const input = readHash(); if (input) load(input); else goHome(); };
+    if (readHash()) follow();
+    window.addEventListener("popstate", follow);
+    return () => window.removeEventListener("popstate", follow);
+  }, [load, goHome]);
+
+  const loadMore = useCallback(async () => {
+    if (!graph || loadingMore) return;
+    const request = requestRef.current;
+    setLoadingMore(true);
+    setError("");
+    try {
+      const page = (g: AddressGraph) => fetchAddressGraph(g.center, NEXT_PAGE, nextOffset(g));
+      const next = await page(graph);
+      // More payments arrived than one page holds, so this page had no older ones.
+      const newOnly = mergeGraphs(graph, next).tx_loaded === graph.tx_loaded;
+      const further = newOnly ? await page(mergeGraphs(graph, next)) : null;
+      if (requestRef.current === request) {
+        setGraph((g) => (g ? [next, further].reduce<AddressGraph>((all, p) => (p ? mergeGraphs(all, p) : all), g) : g));
+      }
+    } catch (err) {
+      if (requestRef.current === request) setError(message(err, "Could not load more transactions."));
     } finally {
       setLoadingMore(false);
     }
   }, [graph, loadingMore]);
 
-  // Node click handler that supports path/taint tool modes
-  const handleNodeSelect = useCallback((node: GraphNode | null) => {
-    if (!node || !graph) {
-      setSelectedNode(node);
-      return;
+  const expand = useCallback(async (address: string) => {
+    const request = requestRef.current;
+    setExpanding(true);
+    setExpandError(null);
+    try {
+      const other = await fetchAddressGraph(address, FIRST_PAGE);
+      if (requestRef.current !== request) return;
+      setGraph((g) => (g ? mergeGraphs(g, other) : g));
+      setAdded((ids) => [...ids, address]);
+      setTab("network");
+    } catch (err) {
+      if (requestRef.current === request) setExpandError({ id: address, text: message(err, "Could not load this address.") });
+    } finally {
+      setExpanding(false);
     }
+  }, []);
 
-    setRightTab("inspect");
+  // --- Shared data for every view ---
 
+  // Transactions that came with an added address belong to the network only.
+  const own = useMemo(() => {
+    if (!graph) return [];
+    const loaded = new Set(graph.center_deltas.map((d) => d.tx_id));
+    return graph.transactions.filter((t) => loaded.has(t.tx_id) && (t.net !== 0 || involves(t, graph.center)));
+  }, [graph]);
+  const hidden = useMemo(() => {
+    const listed = new Set(own.map((t) => t.tx_id));
+    return graph?.center_deltas.filter((d) => d.net !== 0 && !listed.has(d.tx_id)).length ?? 0;
+  }, [graph, own]);
+  const loadedFrom = own.length ? own[own.length - 1].block_time : 0;
+  // Our node lists the amounts that the address still holds, so they can be drawn before their payers are loaded.
+  // They are drawn only when every missing transaction has one. Otherwise the address spent something, and
+  // its change would look like a payment.
+  const earlier = useMemo<TxSummary[]>(() => {
+    if (!graph || !own.length) return [];
+    const loaded = new Set(graph.center_deltas.map((d) => d.tx_id));
+    const rest = unspent.filter((u) => !loaded.has(u.tx_id) && u.time < own[0].block_time);
+    if (rest.length < graph.tx_total - graph.tx_loaded) return [];
+    return rest.map((u) => ({
+      tx_id: u.tx_id, block_time: u.time, net: u.amount, tx_type: "unknown", inputs: [], outputs: [], amounts: [], flows: [], covenants: [],
+    }));
+  }, [graph, own, unspent]);
+  const drawn = useMemo(() => [...own, ...earlier], [own, earlier]);
+  const earlierIds = useMemo(() => new Set(earlier.map((t) => t.tx_id)), [earlier]);
+  const domain = useMemo<TimeRange | null>(() => {
+    if (!own.length || !graph) return null;
+    const complete = graph.tx_loaded >= graph.tx_total;
+    const end = own[0].block_time;
+    // Older history that is not loaded gets a narrow strip, so the loaded payments keep the space.
+    const start = complete ? loadedFrom : earlier.length ? Math.min(loadedFrom, earlier[earlier.length - 1].block_time) : loadedFrom - Math.max((end - loadedFrom) * 0.03, 60_000);
+    const pad = Math.max((end - start) * 0.015, 60_000);
+    return [start - pad, end + pad];
+  }, [own, graph, loadedFrom, earlier]);
+
+  const priceKey = own.length ? `${Math.max(loadedFrom - DAY, own[0].block_time - 364 * DAY)}-${own[0].block_time}` : "";
+  useEffect(() => {
+    if (!priceKey) { setPrices([]); return; }
+    let cancelled = false;
+    const [from, to] = priceKey.split("-").map(Number);
+    fetchPriceRange(from, Math.max(to, from + 1))
+      .then((p) => { if (!cancelled) setPrices(p); })
+      .catch(() => { if (!cancelled) setPrices([]); });
+    return () => { cancelled = true; };
+  }, [priceKey]);
+
+  // The history is counted back from the balance, so both must be from the same moment.
+  const latestBalance = caseBalance !== undefined ? caseBalance
+    : graph && details && details.tx_count === graph.tx_total ? details.balance : null;
+  const balances = useMemo(() => {
+    if (!graph || latestBalance === null) return [];
+    const points = balanceHistory(graph.center_deltas, latestBalance);
+    return graph.tx_loaded >= graph.tx_total && points.length > 0 && points[0].balance !== 0 ? [] : points;
+  }, [graph, latestBalance]);
+  const balanceNote = balances.length || (caseBalance === undefined && !details) ? ""
+    : "Not shown: this balance could not be matched to the loaded transactions.";
+
+  const inRange = useCallback(
+    (tx: TxSummary) => !range || (tx.block_time >= range[0] && tx.block_time <= range[1]), [range]
+  );
+  const isActive = useCallback(
+    (tx: TxSummary) => inRange(tx) && matchesTx(tx, protocol) && (!party || involves(tx, party)),
+    [inRange, protocol, party]
+  );
+  const visible = useMemo(() => own.filter(isActive), [own, isActive]);
+  const parties = useMemo(
+    () => (graph ? listCounterparties(own.filter((t) => inRange(t) && matchesTx(t, protocol)), graph.center) : []),
+    [graph, own, inRange, protocol]
+  );
+  const totals = useMemo(() => {
+    let received = 0;
+    let sent = 0;
+    for (const t of visible) {
+      if (party && graph) {
+        for (const f of paymentsOf(t, graph.center, party)) if (f.target === graph.center) received += f.amount; else sent += f.amount;
+      } else if (t.net > 0) received += t.net; else sent -= t.net;
+    }
+    return { received, sent };
+  }, [visible, party, graph]);
+
+  const nodes = useMemo(() => new Map(graph?.nodes.map((n) => [n.id, n]) ?? []), [graph]);
+  const nameOf = useCallback((id: string) => labels[id] || nodes.get(id)?.name || null, [labels, nodes]);
+
+  const protocols = useMemo(() => {
+    const families = new Set(own.map((t) => t.tx_type.split(":")[0]));
+    return Object.keys(PROTOCOLS).filter((p) => families.has(p));
+  }, [own]);
+  const tokens = useMemo(() => {
+    const family = protocol.split(":")[0];
+    if (family === "covenant") return [...new Set(own.flatMap((t) => t.covenants.map((c) => c.name)).filter((n) => n !== null))].sort();
+    if (family !== "krc20") return [];
+    return [...new Set(own.filter((t) => matchesTx(t, family)).map((t) => t.tx_type.split(":")[2]).filter(Boolean))].sort();
+  }, [own, protocol]);
+
+  // Playback only dims the network. Any other filter rebuilds it, so amounts, paths and tracing match the selection.
+  const networkRange = playing ? null : range;
+  const selectedNetwork = useMemo(() => {
+    if (!graph || graph.legacy) return graph;
+    return networkOf(graph, graph.transactions.filter((t) =>
+      (!networkRange || (t.block_time >= networkRange[0] && t.block_time <= networkRange[1]))
+      && matchesTx(t, protocol) && (!party || involves(t, party))));
+  }, [graph, networkRange, protocol, party]);
+  const network = useMemo(
+    () => selectedNetwork && largestParties(selectedNetwork, showAll ? Infinity : NETWORK_LIMIT, added, [party]),
+    [selectedNetwork, showAll, added, party]
+  );
+  const playedEdges = useMemo(
+    () => (playing && tab === "network" && graph ? new Set(edgesFromTransactions(graph.transactions.filter(isActive)).map((e) => e.id)) : null),
+    [playing, tab, graph, isActive]
+  );
+
+  // --- Playback moves the end of the time range ---
+
+  useEffect(() => {
+    if (!playing || !domain) return;
+    const start = earlier.length ? domain[0] : Math.max(domain[0], loadedFrom);
+    const span = domain[1] - start;
+    const began = performance.now();
+    let frame = requestAnimationFrame(function step(now) {
+      const progress = Math.max(0, Math.min(1, (now - began) / PLAY_MS));
+      if (progress >= 1) { setRange(null); setPlaying(false); return; }
+      setRange([start, start + span * progress]);
+      frame = requestAnimationFrame(step);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [playing, domain, loadedFrom, earlier]);
+
+  useEffect(() => {
+    if (tab !== "network") return;
+    if (nodeSearch) graphRef.current?.highlightSearch(nodeSearch);
+    else graphRef.current?.clearHighlights();
+  }, [nodeSearch, tab, network]);
+
+  // A filter can remove the selected flow or transaction, and it changes the totals of a flow.
+  const shownSelection = useMemo<Selection | null>(() => {
+    if (!selection || playing) return selection;
+    if (selection.kind === "tx") return visible.some((t) => t.tx_id === selection.tx.tx_id) ? selection : null;
+    if (selection.kind === "edge") {
+      const edge = network?.edges.find((e) => e.id === selection.edge.id);
+      return edge ? { kind: "edge", edge } : null;
+    }
+    return selection;
+  }, [selection, playing, visible, network]);
+
+  useEffect(() => { setToolResult(""); setPathSource(null); }, [network]);
+
+  // --- Selection ---
+
+  const selectParty = useCallback((id: string) => {
+    if (id === graph?.center) return;
+    const node: GraphNode = nodes.get(id) ?? {
+      id, label: shortId(id), name: null, balance: null, tx_count: 0, is_center: false, patterns: [],
+      addr_type: id.startsWith(COVENANT_PREFIX) ? "covenant" : "p2pk",
+    };
+    setParty(id);
+    setSelection({ kind: "party", node });
+  }, [nodes, graph]);
+
+  const toggleParty = useCallback((id: string) => {
+    if (party === id) { setParty(null); setSelection(null); } else selectParty(id);
+  }, [party, selectParty]);
+
+  const selectTx = useCallback((txId: string) => {
+    const tx = own.find((t) => t.tx_id === txId);
+    if (tx) setSelection({ kind: "tx", tx });
+  }, [own]);
+
+  const openCovenant = useCallback((id: string, txId?: string) => {
+    setCovenant(id);
+    // Without a transaction, start at the last one in the network, which a filter can hide from the list.
+    setCovenantSeed(txId ?? [graph?.transactions.filter(isActive), graph?.transactions]
+      .map((txs) => summarizeCovenants(txs ?? []).find((c) => c.covenant_id === id)?.last_tx_id).find(Boolean) ?? null);
+    setTab("covenants");
+    setSelection(null);
+  }, [graph, isActive]);
+
+  const handleNode = useCallback((node: GraphNode | null) => {
+    if (!node || !graph) { setSelection(null); return; }
     if (toolMode === "path") {
       if (!pathSource) {
         setPathSource(node.id);
-        setSelectedNode(node);
-      } else {
-        const result = findShortestPath(graph.edges, pathSource, node.id);
-        if (result) {
-          graphRef.current?.highlightPath(result.nodeIds, result.edgeIds);
-        } else {
-          setError("No path found between selected nodes");
-        }
-        setPathSource(null);
-        setSelectedNode(node);
+        return;
       }
+      const path = findShortestPath(network?.edges ?? graph.edges, pathSource, node.id);
+      if (path) graphRef.current?.highlightPath(path.nodeIds, path.edgeIds);
+      setToolResult(path ? `Connected in ${path.edgeIds.length} ${path.edgeIds.length === 1 ? "step" : "steps"}. This does not show that money went from start to end: directions and dates are not checked.` : "No path connects these two parties in the network shown.");
+      setPathSource(null);
       return;
     }
-
     if (toolMode === "taint") {
-      const taint = computeForwardTaint(graph.edges, node.id);
+      const taint = computeForwardTaint(network?.edges ?? graph.edges, node.id);
       graphRef.current?.applyTaint(taint);
-      setSelectedNode(node);
-      return;
+      const reached = Object.keys(taint).length - 1;
+      setToolResult(`Followed payments from ${nameOf(node.id) ?? shortId(node.id)} to ${reached} ${reached === 1 ? "party" : "parties"} in the network shown. This does not show that the same money moved on: dates are not checked.`);
     }
+    setSelection({ kind: "party", node });
+  }, [graph, network, toolMode, pathSource, nameOf]);
 
-    setSelectedNode(node);
-  }, [graph, toolMode, pathSource]);
-
-  const handleEdgeSelect = useCallback((edge: GraphEdge | null) => {
-    setSelectedEdge(edge);
-    if (edge) {
-      setSelectedNode(null);
-      setRightTab("inspect");
-    }
+  const handleEdge = useCallback((edge: GraphEdge | null) => {
+    if (edge) setSelection({ kind: "edge", edge });
   }, []);
 
-  const handleToolModeChange = useCallback((mode: ToolMode) => {
+  const changeTool = useCallback((mode: ToolMode) => {
     setToolMode(mode);
     setPathSource(null);
+    setToolResult("");
     graphRef.current?.clearHighlights();
   }, []);
 
-  // Export functions
-  const handleExportSVG = useCallback(() => {
-    if (!graphRef.current) return;
-    const svgStr = graphRef.current.exportSVG();
-    const blob = new Blob([svgStr], { type: "image/svg+xml" });
-    downloadBlob(blob, "kaspa-graph.svg");
-  }, []);
+  const toolHint = toolMode === "path"
+    ? pathSource ? `Select the end point. Start: ${nameOf(pathSource) ?? shortId(pathSource)}.` : toolResult || "Select the start point."
+    : toolMode === "taint" ? toolResult || "Select a party to follow its payments." : "";
 
-  const handleExportPNG = useCallback(async () => {
-    if (!graphRef.current) return;
-    const blob = await graphRef.current.exportPNG();
-    if (blob) downloadBlob(blob, "kaspa-graph.png");
-  }, []);
+  // --- Export and cases ---
 
-  const handleExportJSON = useCallback(() => {
+  const exportFile = (kind: "json" | "csv") => {
     if (!graph) return;
-    const blob = new Blob([JSON.stringify(graph, null, 2)], { type: "application/json" });
-    downloadBlob(blob, "kaspa-graph.json");
-  }, [graph]);
-
-  const handleExportCSV = useCallback(() => {
-    if (!graph) return;
-    const rows = ["source,target,amount_kas,tx_count,first_seen,last_seen"];
-    for (const e of graph.edges) {
-      rows.push(`${e.source},${e.target},${sompiToKas(e.total_amount)},${e.tx_count},${e.first_seen || ""},${e.last_seen || ""}`);
+    if (kind === "json") {
+      download(new Blob([JSON.stringify(graph, null, 2)], { type: "application/json" }), "kaspa-forensics.json");
+      return;
     }
-    const blob = new Blob([rows.join("\n")], { type: "text/csv" });
-    downloadBlob(blob, "kaspa-graph.csv");
-  }, [graph]);
-
-  // Case management
-  const handleSaveCase = useCallback(() => {
-    if (!graph || !caseName.trim()) return;
-    const c = createCase(caseName.trim(), graph);
-    saveCase(c);
-    setCases(listCases());
-    setCaseName("");
-  }, [graph, caseName]);
-
-  const handleLoadCase = useCallback((c: SavedCase) => {
-    setGraph(c.graph);
-    setCurrentAddress(c.center);
-    setRightTab("inspect");
-  }, []);
-
-  const handleDeleteCase = useCallback((id: string) => {
-    deleteCase(id);
-    setCases(listCases());
-  }, []);
-
-  // URL hash handling
-  useEffect(() => {
-    const addr = getInputFromHash();
-    if (addr) loadGraph(addr, 100);
-  }, [loadGraph]);
-
-  useEffect(() => {
-    function onHashChange() {
-      const addr = getInputFromHash();
-      if (addr && addr !== currentAddress) {
-        loadGraph(addr, 100);
-      } else if (!addr) {
-        setGraph(null);
-        setCurrentAddress("");
-        setError("");
-      }
+    const rows = ["tx_id,time,type,source,target,amount_kas,estimated"];
+    for (const t of visible) {
+      const payments = paymentsOf(t, graph.center, party);
+      const start = [t.tx_id, new Date(t.block_time).toISOString(), t.tx_type];
+      for (const f of payments) rows.push([...start, f.source, f.target, sompiToKasNum(f.amount), !!f.estimated].join(","));
+      if (t.net > 0 && !paymentsOf(t, graph.center, null).length) rows.push([...start, "unknown", graph.center, sompiToKasNum(t.net), false].join(","));
     }
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
-  }, [currentAddress, loadGraph]);
+    download(new Blob([rows.join("\n")], { type: "text/csv" }), "kaspa-forensics.csv");
+  };
 
-  const hasTimeData = timeRangeRef.current !== null;
+  const openCase = (c: SavedCase) => {
+    const saved = normalizeGraph(c.graph);
+    requestRef.current += 1;
+    window.history.pushState(null, "", `#${c.center}`);
+    setQuery(c.center);
+    setTraced(null);
+    setDetails(null);
+    setDetailsFailed(false);
+    setError("");
+    setLoading(false);
+    resetView();
+    setGraph(saved);
+    setCaseBalance(c.balance ?? null);
+    setOpenedCase({ name: c.name, saved: c.created });
+    setUnspent([]);
+    const request = requestRef.current;
+    fetchAddressDetails(c.center).then((d) => { if (requestRef.current === request) setDetails(d); }).catch(() => { if (requestRef.current === request) setDetailsFailed(true); });
+  };
 
-  // Compute available protocols from transactions
-  const availableProtocols = (() => {
-    if (!graph) return [];
-    const PROTOCOL_ORDER = ["kas", "krc20", "kns", "krc721", "kasia", "p2sh"];
-    const protocols = new Set<string>();
-    for (const tx of graph.transactions) {
-      const prefix = tx.tx_type.split(":")[0];
-      if (PROTOCOL_ORDER.includes(prefix)) protocols.add(prefix);
-      else protocols.add(tx.tx_type);
-    }
-    return PROTOCOL_ORDER.filter((p) => protocols.has(p));
-  })();
+  const removeCase = (id: string) => { deleteCase(id); setCases(listCases()); };
 
-  // Available KRC20 tickers from oplist (backend-provided)
-  const availableTokens = graph?.krc20_tokens ?? [];
-
-  const handleProtocolFilterChange = useCallback((filter: string) => {
-    setTxTypeFilter(filter);
-    setTokenFilter("all");
-  }, []);
+  const active = graph || traced || loading;
+  const outdatedCase = !!graph?.legacy;
+  const view: Tab = outdatedCase ? "network" : tab;
+  const shownCovenants = summarizeCovenants(visible);
+  const filtered = range !== null || protocol !== "all" || party !== null;
+  if (covenant && graph && (!filtered || covenantSeed) && !shownCovenants.some((c) => c.covenant_id === covenant)) {
+    // Opened from the network of an added address.
+    shownCovenants.push(...summarizeCovenants(graph.transactions).filter((c) => c.covenant_id === covenant));
+  }
+  const covenantEntries: CovenantEntry[] = traced?.covenants ?? shownCovenants.map((c) => ({
+    covenant_id: c.covenant_id, name: c.name, txCount: c.tx_count, lastAmount: c.last_amount,
+    ...(covenantSeed && c.covenant_id === covenant ? { seedTx: covenantSeed, pinned: true } : { seedTx: c.last_tx_id }),
+  }));
+  const partialRange = !!graph && range !== null && graph.tx_loaded < graph.tx_total && range[0] < loadedFrom;
+  const notLoaded = partialRange && range[1] < loadedFrom ? "This period is not loaded yet. Load older transactions to see it." : null;
+  const remaining = graph ? Math.max(0, graph.tx_total - graph.tx_loaded) : 0;
 
   return (
-    <div className="h-screen flex flex-col relative z-10 md:overflow-hidden overflow-auto">
-      {/* Header */}
-      <header className="forensics-header px-6 py-4">
-        <div className="flex items-center gap-2 md:gap-4 mb-2 md:mb-3 flex-wrap">
-          <div className="flex items-center gap-3">
-            {/* Logo mark */}
-            <div className="relative w-7 h-7 flex items-center justify-center">
-              <svg viewBox="0 0 28 28" width="28" height="28" fill="none">
-                <path d="M14 2L26 8v12l-12 6L2 20V8l12-6z" stroke="#2ff2a8" strokeWidth="1.5" fill="#2ff2a808" />
-                <circle cx="14" cy="14" r="3" fill="#2ff2a8" opacity="0.6" />
-                <line x1="14" y1="14" x2="22" y2="8" stroke="#2ff2a8" strokeWidth="0.8" opacity="0.4" />
-                <line x1="14" y1="14" x2="6" y2="8" stroke="#2ff2a8" strokeWidth="0.8" opacity="0.4" />
-                <line x1="14" y1="14" x2="14" y2="24" stroke="#2ff2a8" strokeWidth="0.8" opacity="0.4" />
-                <circle cx="22" cy="8" r="1.5" fill="#2ff2a8" opacity="0.3" />
-                <circle cx="6" cy="8" r="1.5" fill="#2ff2a8" opacity="0.3" />
-                <circle cx="14" cy="24" r="1.5" fill="#2ff2a8" opacity="0.3" />
-              </svg>
-            </div>
-            <div>
-              <h1 className="forensics-title">Kaspa Forensics</h1>
-            </div>
-          </div>
-          <span className="context-badge">DAG Analysis</span>
-          <a
-            href="https://github.com/kasanova-io/kaspa-trail"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="ml-auto text-[var(--color-text-dim)] hover:text-[var(--color-accent)] transition-colors"
-            title="View on GitHub"
-          >
-            <svg viewBox="0 0 16 16" width="18" height="18" fill="currentColor">
-              <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" />
-            </svg>
-          </a>
+    <>
+      <header className="topbar">
+        <a href="#" className="wordmark" onClick={(e) => { e.preventDefault(); window.history.pushState(null, "", window.location.pathname); goHome(); }}>
+          Kaspa Forensics
+        </a>
+        {active && <AddressSearch key={query} onSearch={open} loading={loading} initialInput={query} />}
+        <nav>
+          {graph && <CaseMenu graph={graph} balance={balances.length ? latestBalance : null} cases={cases} onSaved={() => setCases(listCases())} onOpen={openCase} onDelete={removeCase} />}
           {graph && (
-            <span className="mono text-[10px] text-[var(--color-text-muted)] hidden sm:flex items-center gap-2">
-              <span className="status-dot status-dot-active" />
-              {graph.nodes.length} addresses &middot; {graph.edges.length} flows
-              {graph.tx_total > 0 && ` \u00b7 ${graph.tx_total} txs`}
-            </span>
+            <Menu label="Export">
+              {!graph.legacy && <button onClick={() => exportFile("csv")}>Selected payments, CSV</button>}
+              <button onClick={() => exportFile("json")}>Loaded transactions and network, JSON</button>
+            </Menu>
           )}
-          {toolMode === "path" && pathSource && (
-            <span className="hidden sm:inline text-[10px] text-[var(--color-warning)] font-semibold tracking-wide uppercase">
-              Select destination node (from {pathSource.split(":")[1]?.slice(0, 6)}...)
-            </span>
-          )}
-          {toolMode === "taint" && (
-            <span className="hidden sm:inline text-[10px] text-[var(--color-warning)] font-semibold tracking-wide uppercase">
-              Click node to trace taint
-            </span>
-          )}
-        </div>
-        {(graph || loading) && <AddressSearch onSearch={handleSearch} loading={loading} />}
-        {graph && error && (
-          <p role="alert" className="mt-2 text-xs text-[var(--color-edge-send)] text-center mono tracking-wide">
-            {error}
-          </p>
-        )}
+          <a className="link source" href="https://github.com/kasanova-io/kaspa-trail" target="_blank" rel="noopener noreferrer">Source</a>
+        </nav>
       </header>
 
-      {/* Graph controls toolbar */}
-      {graph && (
-        <GraphControls
-          onExportSVG={handleExportSVG}
-          onExportPNG={handleExportPNG}
-          onExportJSON={handleExportJSON}
-          onExportCSV={handleExportCSV}
-          layout={layout}
-          onLayoutChange={setLayout}
-          searchQuery={searchQuery}
-          onSearchChange={setSearchQuery}
-          toolMode={toolMode}
-          onToolModeChange={handleToolModeChange}
-          isPlaying={isPlaying}
-          onTogglePlay={handleTogglePlay}
-          animationProgress={animationProgress}
-          onProgressChange={handleProgressChange}
-          hasTimeData={hasTimeData}
-          txLoaded={graph.tx_loaded}
-          txTotal={graph.tx_total}
-          onLoadMore={handleLoadMore}
-          loadingMore={loadingMore}
-          protocolFilter={txTypeFilter}
-          onProtocolFilterChange={handleProtocolFilterChange}
-          availableProtocols={availableProtocols}
-          tokenFilter={tokenFilter}
-          onTokenFilterChange={setTokenFilter}
-          availableTokens={availableTokens}
-        />
+      {!active && (
+        <main className="home">
+          <div className="home-search">
+            <h1>Trace a Kaspa address</h1>
+            <AddressSearch key={query} large onSearch={open} loading={loading} initialInput={query} lookupError={error} onEdit={() => setError("")} />
+          </div>
+          <SampleGel name={EXAMPLE.name} onOpen={() => open(EXAMPLE.address)} />
+          <p className="home-example">
+            Higher bands are larger payments. Split bands moved a covenant. These are the <button className="link" onClick={() => open(EXAMPLE.address)}>{EXAMPLE.name}</button> until December 24, 2026.
+          </p>
+          {cases.length > 0 && (
+            <section>
+              <h2>Saved cases</h2>
+              <ul className="case-list">
+                {cases.map((c) => (
+                  <li key={c.id}>
+                    <button className="link" onClick={() => openCase(c)}>{c.name}</button>
+                    <span className="hash muted">{shortId(c.center)}</span>
+                    <span className="muted">{formatDate(c.updated)}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          <footer>Made by <a className="link" href="https://kasanova.app" target="_blank" rel="noopener noreferrer">Kasanova</a></footer>
+        </main>
       )}
 
-      {/* Main content */}
-      <div className="flex-1 flex flex-col md:flex-row md:overflow-hidden">
-        {/* Graph area */}
-        <div className="flex-1 shrink-0 p-1 md:p-2 relative min-h-[50vh] md:min-h-0">
-          {graph ? (
-            <GraphView
-              ref={graphRef}
-              graph={graph}
-              onSelectNode={handleNodeSelect}
-              onSelectEdge={handleEdgeSelect}
-              layout={layout}
-              labels={labels}
-              protocolFilter={txTypeFilter === "krc20" && tokenFilter !== "all" ? `krc20:${tokenFilter}` : txTypeFilter}
-            />
-          ) : !loading ? (
-            <div className="h-full flex items-center justify-center">
-              <div className={`${currentAddress ? "" : "empty-state"} text-center max-w-lg min-w-0 px-3`}>
-                {/* Decorative hex grid */}
-                <div className="mb-8 flex justify-center opacity-20">
-                  <svg viewBox="0 0 200 60" width="200" height="60" fill="none">
-                    {[0, 1, 2, 3, 4].map((i) => (
-                      <g key={i} transform={`translate(${i * 40 + (i % 2 ? 0 : 20)}, ${i % 2 ? 0 : 16})`}>
-                        <path d="M20 0L38 10v20L20 40 2 30V10L20 0z" stroke="#2ff2a8" strokeWidth="0.5" />
-                      </g>
-                    ))}
-                  </svg>
-                </div>
-                <p className="empty-state-title mb-6">
-                  Ready to investigate
-                </p>
-                <div className="mb-6 max-w-xl mx-auto">
-                  <AddressSearch
-                    key={currentAddress}
-                    onSearch={handleSearch}
-                    loading={loading}
-                    initialInput={currentAddress}
-                    lookupError={error}
-                    onEdit={() => setError("")}
-                  />
-                </div>
-                <div className="mt-6 flex justify-center flex-wrap gap-2 text-[10px]">
-                  <span className="px-2.5 py-1 rounded bg-[#3366aa22] text-[#6699dd] font-semibold tracking-wider uppercase">KAS</span>
-                  <span className="px-2.5 py-1 rounded bg-[#ff9f1a22] text-[#ff9f1a] font-semibold tracking-wider uppercase">KRC20</span>
-                  <span className="px-2.5 py-1 rounded bg-[#2ff2a822] text-[#2ff2a8] font-semibold tracking-wider uppercase">KNS</span>
-                  <span className="px-2.5 py-1 rounded bg-[#e6557022] text-[#e65570] font-semibold tracking-wider uppercase">KRC721</span>
-                  <span className="px-2.5 py-1 rounded bg-[#55bbff22] text-[#55bbff] font-semibold tracking-wider uppercase">Kasia</span>
-                </div>
-                <a
-                  href="https://kasanova.app"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="mt-8 inline-block text-[10px] text-[var(--color-text-dim)] hover:text-[var(--color-accent)] transition-colors mono tracking-wide"
-                >
-                  Made with &lt;3 by Kasanova
-                </a>
-              </div>
+      {loading && (
+        <main className="workspace" aria-busy="true">
+          <p role="status" className="muted">Loading {query.length > 40 ? shortId(query) : query}…</p>
+          <div className="skeleton skeleton-timeline" />
+          <div className="skeleton skeleton-table" />
+        </main>
+      )}
+
+      {traced && (
+        <main className="workspace">
+          <section className="subject">
+            <div>
+              <h1>Covenant transaction</h1>
+              <p className="muted"><span className="hash full">{traced.txId}</span>, {formatDateTime(traced.time)}</p>
             </div>
-          ) : null}
-          {loading && (
-            <div className="absolute inset-0 flex items-center justify-center loading-overlay z-10 rounded-lg">
-              <div className="loading-spinner flex flex-col items-center gap-4">
-                <div className="hex-spinner"></div>
-                <span className="text-xs text-[var(--color-text-muted)] tracking-widest uppercase">
-                  Tracing transactions
-                </span>
+          </section>
+          <CovenantView covenants={traced.covenants} selected={covenant} onSelect={setCovenant} nameOf={nameOf} onOpenAddress={open} />
+        </main>
+      )}
+
+      {graph && !loading && (
+        <main className="workspace">
+          <section className="subject">
+            <div>
+              <h1>{nameOf(graph.center) ?? details?.primary_domain ?? (graph.center === EXAMPLE.address ? EXAMPLE.name : "Address")}</h1>
+              <p className="address-line"><span className="hash full">{graph.center}</span><CopyButton value={graph.center} /></p>
+            </div>
+            <dl className="facts">
+              <div>
+                <dt>Balance now</dt>
+                <dd>{details ? <>{formatKas(details.balance)} KAS{currentPrice ? <small>{formatUsd(sompiToKasNum(details.balance) * currentPrice)}</small> : null}</> : detailsFailed ? "Unavailable" : "…"}</dd>
               </div>
+              {!outdatedCase && <div><dt>{filtered ? "Received, selected" : "Received, loaded"}</dt><dd className={totals.received ? "text-in" : ""}>{notLoaded ? "Not loaded" : formatKas(totals.received)}</dd></div>}
+              {!outdatedCase && <div><dt>{party ? "Sent, selected" : filtered ? "Sent with fees, selected" : "Sent with fees, loaded"}</dt><dd className={totals.sent ? "text-out" : ""}>{notLoaded ? "Not loaded" : formatKas(totals.sent)}</dd></div>}
+              {details?.first_tx_time && <div><dt>First seen</dt><dd>{formatDate(details.first_tx_time)}</dd></div>}
+            </dl>
+            {!(details && (details.domains.length > 0 || details.tokens.length > 0 || details.domains_incomplete || details.tokens_incomplete)) ? (
+              <p className="holdings-menu muted">
+                {details ? "No KRC20 tokens or .kas names" : detailsFailed ? <>Balance and holdings could not be loaded. <button className="link" onClick={retryDetails}>Try again</button></> : "Loading holdings…"}
+              </p>
+            ) : (
+              <Menu quiet className="holdings-menu" label={[
+                details.tokens.length && `${details.tokens.length} KRC20 ${details.tokens.length === 1 ? "token" : "tokens"}`,
+                details.domains.length && `${details.domains.length} .kas ${details.domains.length === 1 ? "name" : "names"}`,
+              ].filter(Boolean).join(", ") || "Holdings"}>
+                <Holdings details={details} />
+              </Menu>
+            )}
+          </section>
+
+          {error && <p role="alert" className="alert banner">{error}</p>}
+          {openedCase && !outdatedCase && (
+            <p role="status" className="alert banner">
+              Saved case “{openedCase.name}” from {formatDateTime(openedCase.saved)}. Its transactions are from that time. <button className="link" onClick={() => open(graph.center)}>Load the address again</button> to see newer ones.
+            </p>
+          )}
+          {outdatedCase && (
+            <p role="status" className="alert banner">
+              This case was saved by an older version. Its network is below. For the timeline and payments, <button className="link" onClick={() => open(graph.center)}>load the address again</button>.
+            </p>
+          )}
+
+          {graph.tx_total > 0 && !outdatedCase && (
+            <section className="panel" aria-label="Timeline">
+              <div className="panel-bar">
+                {domain && <><button className="button" onClick={() => { if (playing) { setPlaying(false); } else { setPlaying(true); } }}>
+                  <Icon name={playing ? "pause" : "play"} size={13} />{playing ? "Pause" : "Play"}
+                </button>
+                <div className="segments" role="group" aria-label="Time range">
+                  {([[remaining > 0 ? "All loaded" : "All", 0], ["30 days", 30], ["7 days", 7], ["24 hours", 1]] as const).map(([label, days]) => (
+                    <button key={label} aria-pressed={days ? range !== null && own.length > 0 && range[1] === own[0].block_time && range[0] === own[0].block_time - days * DAY : range === null}
+                      disabled={days > 0 && remaining > 0 && own.length > 0 && own[0].block_time - days * DAY < loadedFrom}
+                      title={days > 0 && remaining > 0 && own.length > 0 && own[0].block_time - days * DAY < loadedFrom ? "Load older transactions to use this period" : undefined}
+                      onClick={() => { setPlaying(false); if (!days) setRange(null); else if (own.length) setRange([own[0].block_time - days * DAY, own[0].block_time]); }}>{label}</button>
+                  ))}
+                </div>
+                </>}
+                <p className={`muted range-text ${range || earlier.length ? "is-set" : ""}`}>{range ? `${formatDateTime(range[0])} to ${formatDateTime(range[1])}${partialRange ? `. Totals and lists start at ${formatDateTime(loadedFrom)}.` : ""}` : earlier.length ? `Bands before ${formatDateTime(loadedFrom)} are amounts still held. Load older transactions to see who paid.` : domain ? "Drag on the balance to select a period." : ""}</p>
+                <p className="loaded">
+                  {graph.tx_loaded.toLocaleString("en-US")} of {graph.tx_total.toLocaleString("en-US")} transactions loaded{remaining > 0 && own.length > 0 && `, back to ${formatDateTime(loadedFrom)}`}
+                  {remaining > 0 && (
+                    <button className="button" onClick={loadMore} disabled={loadingMore}>
+                      {loadingMore ? "Loading…" : `Load ${Math.min(NEXT_PAGE, remaining).toLocaleString("en-US")} older`}
+                    </button>
+                  )}
+                </p>
+              </div>
+              {domain ? <Timeline transactions={drawn} earlier={earlierIds} isActive={isActive} balances={balances} balanceNote={balanceNote} domain={domain} loadedFrom={loadedFrom}
+                unloadedCount={remaining} range={range} onRangeChange={(r) => { setPlaying(false); setRange(r); }}
+                selectedTx={shownSelection?.kind === "tx" ? shownSelection.tx.tx_id : null} onSelectTx={selectTx} /> : (
+                <p className="empty">{hidden > 0 ? hiddenText(hidden) : "The loaded transactions do not change this balance."}{remaining > 0 && " Load older transactions to continue."}</p>
+              )}
+            </section>
+          )}
+          {graph.tx_total === 0 && <p className="empty">No transactions found. Check that the address is correct.</p>}
+
+          {graph.transactions.length > 0 && (
+            <div className={`detail ${shownSelection ? "has-inspector" : ""}`}>
+              <section className="panel">
+                <div className="panel-bar tabs-bar">
+                  <div role="tablist" className="tabs" aria-label="Views">
+                    {([
+                      ["parties", "Parties", parties.length], ["transactions", "Transactions", visible.length],
+                      ["network", "Network", null], ["covenants", "Covenants", shownCovenants.length],
+                    ] as const).filter(([id]) => !outdatedCase || id === "network").map(([id, label, count]) => (
+                      <button key={id} role="tab" id={`tab-${id}`} aria-controls="view" aria-selected={view === id} onClick={() => setTab(id)}>
+                        {label}{count !== null && <span>{count.toLocaleString("en-US")}</span>}
+                      </button>
+                    ))}
+                  </div>
+                  {!outdatedCase && (
+                    <div className="filters">
+                      {party && (
+                        <button className="chip" onClick={() => { setParty(null); setSelection(null); }}>
+                          With {nameOf(party) ?? shortId(party)}<Icon name="close" size={12} />
+                        </button>
+                      )}
+                      <select className="input" aria-label="Protocol" value={protocol.split(":")[0]} onChange={(e) => setProtocol(e.target.value)}>
+                        <option value="all">All protocols</option>
+                        {protocols.map((p) => <option key={p} value={p}>{PROTOCOLS[p]}</option>)}
+                      </select>
+                      {tokens.length > 0 && (
+                        <select className="input" aria-label="Token" value={protocol.split(":")[1] ?? ""}
+                          onChange={(e) => setProtocol(protocol.split(":")[0] + (e.target.value ? `:${e.target.value}` : ""))}>
+                          <option value="">All tokens</option>
+                          {tokens.map((t) => <option key={t}>{t}</option>)}
+                        </select>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <div id="view" role="tabpanel" aria-labelledby={`tab-${view}`}>
+                  {view === "parties" && <Counterparties parties={parties} partial={remaining > 0} filtered={filtered} notLoaded={notLoaded}
+                    domain={earlier.length ? [loadedFrom, own[0].block_time + 1] : domain ?? [0, 1]} nameOf={nameOf} selected={party} onSelect={toggleParty} />}
+                  {view === "transactions" && (
+                    <TxList transactions={visible} center={graph.center} prices={prices} nameOf={nameOf}
+                      selected={shownSelection?.kind === "tx" ? shownSelection.tx.tx_id : null} onSelect={selectTx} hidden={filtered ? 0 : hidden} notLoaded={notLoaded} />
+                  )}
+                  {view === "network" && network && (
+                    <>
+                      <GraphControls layout={layout} onLayoutChange={setLayout} toolMode={toolMode} onToolModeChange={changeTool}
+                        hint={toolHint} searchQuery={nodeSearch} onSearchChange={setNodeSearch}
+                        onExportSVG={() => { const svg = graphRef.current?.exportSVG(); if (svg) download(new Blob([svg], { type: "image/svg+xml" }), "kaspa-network.svg"); }}
+                        onExportPNG={async () => { const png = await graphRef.current?.exportPNG(); if (png) download(png, "kaspa-network.png"); }}
+                        shown={network.nodes.length - 1} total={(selectedNetwork?.nodes.length ?? 1) - 1} showAll={showAll} onShowAllChange={setShowAll} />
+                      <GraphView ref={graphRef} graph={network} onSelectNode={handleNode} onSelectEdge={handleEdge}
+                        layout={layout} labels={labels} activeEdges={playedEdges} />
+                    </>
+                  )}
+                  {view === "covenants" && (
+                    <CovenantView covenants={covenantEntries} center={graph.center} selected={covenant} filtered={filtered}
+                      onSelect={(id) => { setCovenant(id); setCovenantSeed(null); }} nameOf={nameOf} onOpenAddress={open} />
+                  )}
+                </div>
+              </section>
+              {shownSelection && (
+                <InfoPanel selection={shownSelection} center={graph.center} prices={prices} currentPrice={currentPrice} nameOf={nameOf}
+                  onClose={() => setSelection(null)} onExpandNode={expand} onOpenAddress={open}
+                  onOpenCovenant={openCovenant} onSelectParty={selectParty} onLabelChange={() => setLabels(getLabels())} expanding={expanding}
+                  expandError={expandError && shownSelection.kind === "party" && expandError.id === shownSelection.node.id ? expandError.text : ""} />
+              )}
             </div>
           )}
-        </div>
-
-        {/* Right sidebar */}
-        {graph && (
-          <aside className="w-full md:w-80 sidebar flex flex-col md:overflow-hidden">
-            {/* Tabs */}
-            <div className="flex border-b border-[var(--color-border)]">
-              {(["inspect", "txs", "cases"] as const).map((tab) => (
-                <button
-                  key={tab}
-                  onClick={() => setRightTab(tab)}
-                  className={`flex-1 px-3 py-2.5 tab-btn ${
-                    rightTab === tab ? "tab-btn-active" : "tab-btn-inactive"
-                  }`}
-                >
-                  {tab === "txs" ? `Txs (${graph.transactions.length})` : tab === "cases" ? "Cases" : "Inspect"}
-                </button>
-              ))}
-            </div>
-            {/* Tab content */}
-            <div className="flex-1 overflow-auto">
-              {rightTab === "inspect" && (
-                <InfoPanel
-                  selectedNode={selectedNode}
-                  selectedEdge={selectedEdge}
-                  onExpandNode={handleExpandNode}
-                  prices={prices}
-                  onLabelChange={refreshLabels}
-                />
-              )}
-              {rightTab === "txs" && (
-                <TxList
-                  transactions={graph.transactions}
-                  center={graph.center}
-                  prices={prices}
-                  typeFilter={txTypeFilter}
-                  onTypeFilterChange={handleProtocolFilterChange}
-                  tokenFilter={tokenFilter}
-                  onTokenFilterChange={setTokenFilter}
-                  availableTokens={availableTokens}
-                />
-              )}
-              {rightTab === "cases" && (
-                <div className="p-4 space-y-3 text-xs">
-                  <div className="space-y-1">
-                    <p className="section-label">Save Investigation</p>
-                    <div className="flex gap-1 mt-2">
-                      <input
-                        type="text"
-                        value={caseName}
-                        onChange={(e) => setCaseName(e.target.value)}
-                        placeholder="Case name..."
-                        className="flex-1 px-2 py-1.5 rounded field-input"
-                        onKeyDown={(e) => { if (e.key === "Enter") handleSaveCase(); }}
-                      />
-                      <button
-                        onClick={handleSaveCase}
-                        className="px-3 py-1.5 rounded text-[10px] btn-primary"
-                      >
-                        Save
-                      </button>
-                    </div>
-                  </div>
-                  {cases.length > 0 && (
-                    <div className="space-y-2">
-                      <p className="section-label">Saved Cases ({cases.length})</p>
-                      <div className="space-y-1">
-                        {cases.map((c) => (
-                          <div key={c.id} className="flex items-center justify-between p-2.5 rounded info-card">
-                            <div className="flex-1 min-w-0">
-                              <p className="font-semibold truncate text-[var(--color-text)]">{c.name}</p>
-                              <p className="text-[9px] text-[var(--color-text-muted)] mono mt-0.5">
-                                {c.graph.nodes.length} nodes &middot; {new Date(c.updated).toLocaleDateString()}
-                              </p>
-                            </div>
-                            <div className="flex gap-1 ml-2">
-                              <button
-                                onClick={() => handleLoadCase(c)}
-                                className="px-2 py-1 rounded text-[9px] btn-primary"
-                              >
-                                Load
-                              </button>
-                              <button
-                                onClick={() => handleDeleteCase(c.id)}
-                                className="px-2 py-1 rounded text-[9px] btn-danger"
-                              >
-                                Del
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                  {cases.length === 0 && (
-                    <p className="text-[var(--color-text-dim)] text-center py-6 mono text-[10px] tracking-wide">
-                      No saved cases
-                    </p>
-                  )}
-                </div>
-              )}
-            </div>
-          </aside>
-        )}
-      </div>
-    </div>
+        </main>
+      )}
+    </>
   );
 }
 
-function downloadBlob(blob: Blob, filename: string) {
+function CopyButton({ value }: { value: string }) {
+  const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
+  return (
+    <><button className="icon-button" aria-label={copied ? "Address copied" : "Copy address"}
+      onClick={() => Promise.resolve().then(() => navigator.clipboard.writeText(value)).then(() => { setFailed(false); setCopied(true); setTimeout(() => setCopied(false), 1600); }).catch(() => setFailed(true))}>
+      <Icon name={copied ? "check" : "copy"} />
+    </button>{failed && <span role="alert" className="muted">Could not copy</span>}</>
+  );
+}
+
+function CaseMenu({ graph, balance, cases, onSaved, onOpen, onDelete }: {
+  graph: AddressGraph; balance: number | null; cases: SavedCase[]; onSaved: () => void; onOpen: (c: SavedCase) => void; onDelete: (id: string) => void;
+}) {
+  const [name, setName] = useState("");
+  const [status, setStatus] = useState("");
+  function save(e: React.FormEvent) {
+    e.preventDefault();
+    if (!name.trim()) return;
+    if (saveCase(createCase(name.trim(), graph, balance))) {
+      setStatus("Case saved in this browser.");
+      setName("");
+      onSaved();
+    } else {
+      setStatus("This browser could not save the case. Delete a saved case, or export JSON to keep a copy.");
+    }
+  }
+  return (
+    <Menu label="Cases">
+        <form className="inline-form" onSubmit={save}>
+          <label htmlFor="case-name">Save the loaded data as a case</label>
+          <div><input id="case-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="Case name" /><button className="button primary">Save</button></div>
+        </form>
+        {status && <p role="status" className="muted">{status}</p>}
+        {cases.length > 0 && (
+          <ul className="case-list">
+            {cases.map((c) => (
+              <li key={c.id}>
+                <button className="link" onClick={() => onOpen(c)}>{c.name}</button>
+                <span className="muted">{formatDate(c.updated)}</span>
+                <button className="icon-button" aria-label={`Delete ${c.name}`} onClick={() => onDelete(c.id)}><Icon name="close" size={13} /></button>
+              </li>
+            ))}
+          </ul>
+        )}
+    </Menu>
+  );
+}
+
+function download(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

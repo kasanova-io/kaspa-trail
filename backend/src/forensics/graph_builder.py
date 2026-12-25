@@ -4,7 +4,23 @@
 from collections import defaultdict
 from typing import Any
 
-from forensics.models import AddressGraph, GraphEdge, GraphNode, TxSummary
+from forensics.covenants import (
+    center_delta,
+    center_net,
+    covenant_actions,
+    covenant_entity,
+    is_covenant_entity,
+    net_flows,
+)
+from forensics.models import (
+    AddressGraph,
+    CenterDelta,
+    CovenantAction,
+    CovenantSummary,
+    GraphEdge,
+    GraphNode,
+    TxSummary,
+)
 
 DUST_THRESHOLD = 100_000  # 0.001 KAS in sompi
 SOMPI_PER_KAS = 100_000_000
@@ -31,6 +47,8 @@ def _truncate_address(address: str) -> str:
 
 def _detect_addr_type(address: str) -> str:
     """Detect address type from prefix. kaspa:q = P2PK, kaspa:p = P2SH."""
+    if is_covenant_entity(address):
+        return "covenant"
     _, _, payload = address.partition(":")
     if payload.startswith("p"):
         return "p2sh"
@@ -63,15 +81,6 @@ def _detect_tx_patterns(
     if n_inputs >= 5 and n_outputs <= 2:
         for addr in output_addresses:
             patterns["fan_in"].add(addr)
-
-    # Peel chain: 1 input address, exactly 2 outputs, one output is >90% of total
-    if n_inputs == 1 and n_outputs == 2:
-        total = sum(output_amounts)
-        if total > 0:
-            ratio = max(output_amounts) / total
-            if ratio > 0.9:
-                for addr in input_addresses:
-                    patterns["peel_chain"].add(addr)
 
     # Dust outputs
     for addr, amt in zip(output_addresses, output_amounts):
@@ -153,9 +162,7 @@ def _classify_tx_type(
     ]
 
     if not p2sh_outputs:
-        has_p2sh_input = any(
-            a.startswith(("kaspa:p", "kaspatest:p")) for a in input_addresses
-        )
+        has_p2sh_input = any(a.startswith(("kaspa:p", "kaspatest:p")) for a in input_addresses)
         if has_p2sh_input:
             # P2SH reveal without script data — can't determine protocol
             return "p2sh:reveal"
@@ -209,6 +216,36 @@ def _is_reveal(tx_type: str) -> bool:
     return tx_type in ("krc20:unknown", "p2sh:reveal")
 
 
+def _covenant_tx_type(actions: list[CovenantAction]) -> str:
+    """Name the transaction after its most significant covenant event."""
+    order = ["genesis", "close", "transition"]
+    main = min(actions, key=lambda a: (order.index(a.action), a.name is None))
+    return f"covenant:{main.action}" + (f":{main.name}" if main.name else "")
+
+
+def _summarize_covenants(summaries: list[TxSummary]) -> list[CovenantSummary]:
+    """Collect covenants from transactions sorted newest first."""
+    found: dict[str, CovenantSummary] = {}
+    for tx in summaries:
+        for action in tx.covenants:
+            entry = found.get(action.covenant_id)
+            if entry is None:
+                entry = found[action.covenant_id] = CovenantSummary(
+                    covenant_id=action.covenant_id,
+                    name=action.name,
+                    tx_count=0,
+                    first_seen=tx.block_time,
+                    last_seen=tx.block_time,
+                    last_tx_id=tx.tx_id,
+                    last_amount=action.amount_out,
+                    actions={},
+                )
+            entry.tx_count += 1
+            entry.first_seen = min(entry.first_seen, tx.block_time)
+            entry.actions[action.action] = entry.actions.get(action.action, 0) + 1
+    return sorted(found.values(), key=lambda c: c.tx_count, reverse=True)
+
+
 def build_address_graph(
     center: str,
     transactions: list[dict[str, Any]],
@@ -216,24 +253,20 @@ def build_address_graph(
     names: dict[str, str] | None = None,
     krc20_ops: dict[str, str] | None = None,
     p2sh_op: dict[str, str] | None = None,
+    covenant_names: dict[str, str] | None = None,
 ) -> AddressGraph:
     """Build an address interaction graph from raw transaction data.
 
-    For each accepted transaction, creates directed edges from every input address
-    to every output address, weighted by the output amount.
-    Reveal transactions (from oplist and script detection) are excluded from
-    edges, nodes, and the transaction list.
+    Edges carry the net value each participant paid to another. A covenant is one
+    participant under its covenant ID. Reveal transactions (from oplist and script
+    detection) are excluded from edges, nodes, and the transaction list.
     """
     krc20_ops = krc20_ops or {}
     p2sh_op = p2sh_op or {}
 
     # Pre-compute sets for filtering and enrichment
     reveal_tx_ids = set(krc20_ops.keys())
-    krc20_tokens = sorted({
-        v.split(":")[2]
-        for v in krc20_ops.values()
-        if len(v.split(":")) >= 3
-    })
+    krc20_tokens = sorted({v.split(":")[2] for v in krc20_ops.values() if len(v.split(":")) >= 3})
 
     edge_map: dict[tuple[str, str], dict] = defaultdict(
         lambda: {
@@ -248,6 +281,7 @@ def build_address_graph(
     node_net_flow: dict[str, int] = defaultdict(int)
     node_patterns: dict[str, set[str]] = defaultdict(set)
     tx_summaries: list[TxSummary] = []
+    center_deltas: list[CenterDelta] = []
 
     for tx in transactions:
         if not tx.get("is_accepted", False):
@@ -255,11 +289,15 @@ def build_address_graph(
 
         tx_id = tx["transaction_id"]
 
+        block_time = tx.get("block_time") or 0
+        net = center_delta(tx, center)
+        center_deltas.append(CenterDelta(tx_id=tx_id, block_time=block_time, net=net))
+        actions = covenant_actions(tx, covenant_names)
+
         # Skip oplist reveals — they're the second half of commit-reveal pairs
-        if tx_id.lower() in reveal_tx_ids:
+        if tx_id.lower() in reveal_tx_ids and not actions:
             continue
 
-        block_time = tx.get("block_time", 0)
         input_addresses = set()
         for inp in tx.get("inputs") or []:
             addr = inp.get("previous_outpoint_address")
@@ -276,27 +314,26 @@ def build_address_graph(
             output_addresses.append(out_addr)
             output_amounts.append(out_amount)
 
-        tx_type = _classify_tx_type(
-            tx, tx_id, input_addresses, output_addresses, output_amounts, krc20_ops
-        )
+        if actions:
+            tx_type = _covenant_tx_type(actions)
+        else:
+            tx_type = _classify_tx_type(
+                tx, tx_id, input_addresses, output_addresses, output_amounts, krc20_ops
+            )
+            # Skip script-detected reveals not in oplist
+            if _is_reveal(tx_type):
+                continue
+            # Enrich with ticker from P2SH→op mapping before building edges
+            tx_type = _enrich_tx_type(tx_type, output_addresses, p2sh_op)
 
-        # Skip script-detected reveals not in oplist
-        if _is_reveal(tx_type):
-            continue
-
-        # Enrich with ticker from P2SH→op mapping before building edges
-        tx_type = _enrich_tx_type(tx_type, output_addresses, p2sh_op)
-
-        # Build edges with enriched type
-        for out_addr, out_amount in zip(output_addresses, output_amounts):
-            for in_addr in input_addresses:
-                key = (in_addr, out_addr)
-                edge_map[key]["total_amount"] += out_amount
-                edge_map[key]["block_times"].append(block_time)
-                if tx_id not in edge_map[key]["tx_ids"]:
-                    edge_map[key]["tx_ids"].append(tx_id)
-                    edge_map[key]["tx_count"] += 1
-                edge_map[key]["tx_types"][tx_type] += 1
+        flows = net_flows(tx, center)
+        for flow in flows:
+            edge = edge_map[(flow.source, flow.target)]
+            edge["total_amount"] += flow.amount
+            edge["block_times"].append(block_time)
+            edge["tx_ids"].append(tx_id)
+            edge["tx_count"] += 1
+            edge["tx_types"][tx_type] += 1
 
         tx_summaries.append(
             TxSummary(
@@ -306,20 +343,22 @@ def build_address_graph(
                 outputs=output_addresses,
                 amounts=output_amounts,
                 tx_type=tx_type,
+                net=center_net(tx, center),
+                flows=flows,
+                covenants=actions,
             )
         )
 
-        for addr in input_addresses:
-            node_tx_counts[addr] += 1
-        for out_addr, out_amount in zip(output_addresses, output_amounts):
-            node_tx_counts[out_addr] += 1
-            node_net_flow[out_addr] += out_amount
-        # Approximate input spend: total outputs / number of input addresses
-        total_out = sum(output_amounts)
-        if input_addresses:
-            per_input = total_out // len(input_addresses)
-            for addr in input_addresses:
-                node_net_flow[addr] -= per_input
+        participants = {f.source for f in flows} | {f.target for f in flows}
+        for participant in participants or set(output_addresses):
+            node_tx_counts[participant] += 1
+        for flow in flows:
+            if flow.source != flow.target:
+                node_net_flow[flow.target] += flow.amount
+                node_net_flow[flow.source] -= flow.amount
+
+        if actions:
+            continue  # covenant states are not payers or payees
 
         # Detect patterns
         tx_patterns = _detect_tx_patterns(tx, input_addresses, output_addresses, output_amounts)
@@ -330,7 +369,9 @@ def build_address_graph(
     all_addresses = set(node_tx_counts.keys())
     all_addresses.add(center)
 
-    names = names or {}
+    names = dict(names or {})
+    for covenant_id, symbol in (covenant_names or {}).items():
+        names[covenant_entity(covenant_id)] = symbol
     nodes = []
     for addr in all_addresses:
         name = names.get(addr)
@@ -376,4 +417,6 @@ def build_address_graph(
         tx_total=tx_total,
         tx_loaded=len(transactions),
         krc20_tokens=krc20_tokens,
+        covenants=_summarize_covenants(tx_summaries),
+        center_deltas=center_deltas,
     )
